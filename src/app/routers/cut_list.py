@@ -37,6 +37,10 @@ async def _has_completed_cnc_submission(
     return bool(latest_cnc and latest_cnc.is_completed)
 
 
+def _requires_final_programming(fab: Fab) -> bool:
+    return fab.final_programming_needed is not False and not fab.fp_not_needed
+
+
 def _requires_cnc_programming(fab: Fab) -> bool:
     return fab.cnc_linft is not None and fab.cnc_linft > 0
 
@@ -132,7 +136,7 @@ async def schedule_shop_date(
             fab.next_stage = "install_scheduling"
         else:
             fab.current_stage = "cut_list"
-            fab.next_stage = "final_programming"
+            fab.next_stage = "final_programming" if _requires_final_programming(fab) else "shop"
 
         fab_note = FabNotes(
             fab_id=fab_id,
@@ -323,6 +327,7 @@ async def get_cut_list_details(
             "shop_date_schedule": fab.shop_date_schedule.isoformat() if fab.shop_date_schedule else None,
             "installation_date": fab.installation_date.isoformat() if fab.installation_date else None,
             "final_programming_complete": fab.final_programming_complete,
+            "final_programming_needed": fab.final_programming_needed,
             "confirmed_date": fab.confirmed_date.isoformat() if fab.confirmed_date else None,
             "slab_smith_used": fab.slab_smith_used,
             "fp_not_needed": fab.fp_not_needed,

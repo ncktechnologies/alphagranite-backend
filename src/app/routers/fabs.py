@@ -226,6 +226,15 @@ def _install_to_schedule_filter():
     )
 
 
+def _final_programming_required_filter():
+    # Final programming is skipped when the FAB was created with "Final programming
+    # not needed" or the cut list marked it not needed.
+    return and_(
+        Fab.final_programming_needed.isnot(False),
+        Fab.fp_not_needed.isnot(True),
+    )
+
+
 def _pending_final_programming_filter():
     return or_(
         Fab.current_stage == "final_programming",
@@ -233,6 +242,7 @@ def _pending_final_programming_filter():
             Fab.current_stage == "cut_list",
             Fab.shop_date_schedule.isnot(None),
             Fab.final_programming_complete.is_(False),
+            _final_programming_required_filter(),
         ),
     )
 
@@ -3165,7 +3175,8 @@ async def get_pending_final_programming_fabs(
     
     Criteria:
     - current_stage == "final_programming" OR
-    - (current_stage == "cut_list" AND shop_date_schedule IS NOT NULL AND final_programming_complete == False)
+    - (current_stage == "cut_list" AND shop_date_schedule IS NOT NULL AND final_programming_complete == False
+       AND final programming is needed)
     
     Supports filtering by:
     - shop_date_schedule date range
@@ -3227,16 +3238,7 @@ async def get_pending_final_programming_fabs(
         .outerjoin(DrafterAssignedByUser, Fab.drafter_assigned_by == DrafterAssignedByUser.id)
     
     # Apply final programming criteria
-    query = query.where(
-        or_(
-            Fab.current_stage == "final_programming",
-            and_(
-                Fab.current_stage == "cut_list",
-                Fab.shop_date_schedule.isnot(None),
-                Fab.final_programming_complete == False
-            )
-        )
-    )
+    query = query.where(_pending_final_programming_filter())
     
     # Apply optional filters
     if job_id:
@@ -3284,16 +3286,7 @@ async def get_pending_final_programming_fabs(
         )
     
     # Get total count before pagination
-    count_query = select(func.count()).select_from(Fab).where(
-        or_(
-            Fab.current_stage == "final_programming",
-            and_(
-                Fab.current_stage == "cut_list",
-                Fab.shop_date_schedule.isnot(None),
-                Fab.final_programming_complete == False
-            )
-        )
-    )
+    count_query = select(func.count()).select_from(Fab).where(_pending_final_programming_filter())
     if job_id:
         count_query = count_query.where(Fab.job_id == job_id)
     if drafter_id is not None:
