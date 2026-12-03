@@ -2323,7 +2323,7 @@ async def get_earliest_availability(
         ).all()
         ws_rows = (
             await db.execute(
-                select(WorkStation.id, WorkStation.name)
+                select(WorkStation.id, WorkStation.name, WorkStation.attendance_required)
                 .where(WorkStation.id.in_(list(workstation_ids)))
             )
         ).all()
@@ -2334,6 +2334,7 @@ async def get_earliest_availability(
             for row in user_rows
         }
         ws_name_map = {row[0]: row[1] for row in ws_rows}
+        attendance_required_ws = {row[0] for row in ws_rows if row[2]}
 
         missing_users = sorted(operator_ids - valid_users)
         missing_ws = sorted(workstation_ids - valid_ws)
@@ -2368,23 +2369,36 @@ async def get_earliest_availability(
         )
         conflict_rows = (await db.execute(conflict_query)).scalars().all()
 
+        # Attendance flags for the workstations the operators are already booked on.
+        other_ws_ids = {p.workstation_id for p in conflict_rows} - workstation_ids
+        if other_ws_ids:
+            attendance_required_ws |= set(
+                (
+                    await db.execute(
+                        select(WorkStation.id).where(
+                            WorkStation.id.in_(list(other_ws_ids)),
+                            WorkStation.attendance_required.is_(True),
+                        )
+                    )
+                ).scalars().all()
+            )
+
+        # Busy time must match what Schedule Plan checks (_assert_no_shop_plan_conflicts),
+        # or a proposed slot can be rejected on save.
         busy_by_ws: Dict[int, List[Tuple[datetime, datetime]]] = {}
-        busy_by_user: Dict[int, List[Tuple[datetime, datetime]]] = {}
+        busy_by_user: Dict[int, List[Tuple[int, datetime, datetime]]] = {}
 
         for p in conflict_rows:
             p_start = _normalize_naive_dt(p.scheduled_start_date)
-            dur_hours = float(p.estimated_hours or 0)
-            if not p_start or dur_hours <= 0:
+            # The stored end can roll over to the next workday, so don't recompute it.
+            p_end = _get_effective_scheduled_end(p)
+            if not p_start or not p_end:
                 continue
-            p_end = _compute_lunch_adjusted_end(p_start, dur_hours)
+            p_end = _normalize_naive_dt(p_end)
+            if p_end <= p_start:
+                continue
             busy_by_ws.setdefault(p.workstation_id, []).append((p_start, p_end))
-            busy_by_user.setdefault(p.user_id, []).append((p_start, p_end))
-
-        # Merge intervals per resource
-        for ws_id, intervals in busy_by_ws.items():
-            busy_by_ws[ws_id] = _merge_intervals(intervals)
-        for user_id, intervals in busy_by_user.items():
-            busy_by_user[user_id] = _merge_intervals(intervals)
+            busy_by_user.setdefault(p.user_id, []).append((p.workstation_id, p_start, p_end))
 
         results = []
         # Stage requests are chained in request order. Stage N starts on/after
@@ -2401,8 +2415,17 @@ async def get_earliest_availability(
                     detail=f"estimated_hours must be > 0 for operator_id={req.operator_id}, workstation_id={req.workstation_id}"
                 )
 
+            # A workstation can't be double-booked. An operator can run two workstations
+            # at once unless either one requires attendance.
+            requested_needs_attendance = req.workstation_id in attendance_required_ws
+            operator_busy = [
+                (b_start, b_end)
+                for ws_id, b_start, b_end in busy_by_user.get(req.operator_id, [])
+                if ws_id != req.workstation_id
+                and (requested_needs_attendance or ws_id in attendance_required_ws)
+            ]
             combined_busy = _merge_intervals(
-                (busy_by_ws.get(req.workstation_id, []) + busy_by_user.get(req.operator_id, []))
+                busy_by_ws.get(req.workstation_id, []) + operator_busy
             )
 
             proposals = []
