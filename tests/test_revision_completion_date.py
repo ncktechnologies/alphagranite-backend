@@ -4,7 +4,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from src.app.interface.business_schemas import RevisionUpdate
+from src.app.interface.business_schemas import RevisionCreate, RevisionUpdate
 from src.app.routers import revisions
 
 
@@ -53,3 +53,34 @@ async def test_saving_a_revision_keeps_the_type_the_requester_chose():
 
     assert revision.revision_type == "cad"
     assert revision.revision_notes == "done"
+
+
+async def _created_revision(**payload):
+    """The Revision row create_revision adds for this request."""
+    result = MagicMock()
+    result.scalar_one_or_none.return_value = SimpleNamespace(id=9, current_stage="sales_ct")
+    db = SimpleNamespace(execute=AsyncMock(return_value=result), add=MagicMock(), commit=AsyncMock(),
+                         refresh=AsyncMock(), rollback=AsyncMock())
+    try:
+        await revisions.create_revision(
+            RevisionCreate(fab_id=9, revision_type="cad", requested_by=4, **payload), db, SimpleNamespace(id=4)
+        )
+    except Exception:
+        pass  # response building isn't under test
+    return db.add.call_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_a_request_sent_as_notes_is_stored_as_the_revision_reason():
+    # The Sales CT screen used to send its note as revision_notes with no reason at all.
+    revision = await _created_revision(revision_notes="PLEASE REMOVE SCRIBE ON PC 1 OF 4")
+    assert (revision.revision_reason, revision.revision_notes) == ("PLEASE REMOVE SCRIBE ON PC 1 OF 4", None)
+
+
+@pytest.mark.asyncio
+async def test_a_request_with_a_reason_keeps_its_reason_and_notes_apart():
+    revision = await _created_revision(revision_reason="Faucet hole missing")
+    assert (revision.revision_reason, revision.revision_notes) == ("Faucet hole missing", None)
+    # The revisor screen sends a reason (even an empty one) alongside the revisor's own notes.
+    revision = await _created_revision(revision_reason="", revision_notes="Added faucet hole")
+    assert (revision.revision_reason, revision.revision_notes) == ("", "Added faucet hole")

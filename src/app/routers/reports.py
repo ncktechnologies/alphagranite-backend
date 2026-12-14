@@ -3200,6 +3200,19 @@ async def get_owner_shop_status_report(
     )
 
 
+def _revision_reason_and_notes(
+    reason: Optional[str], notes: Optional[str], is_completed: Optional[bool]
+) -> tuple[Optional[str], Optional[str]]:
+    """Reason is what the requester asked for; notes are the revisor's reply.
+
+    Requests made before the Sales CT screen sent a reason hold the request in the notes
+    until the revisor's first save, so an open revision with only notes is still the request.
+    """
+    if not (reason or "").strip() and (notes or "").strip() and not is_completed:
+        return notes, None
+    return reason, notes
+
+
 @router.get("/reports/owner/revision-report", response_model=SuccessResponse[dict])
 async def get_owner_revision_report(
     start_date: Optional[date] = Query(None, description="Inclusive start date filter"),
@@ -3279,6 +3292,7 @@ async def get_owner_revision_report(
             Revision.revision_type,
             Revision.revision_reason,
             Revision.revision_notes,
+            Revision.is_completed,
             Revision.requested_by,
             Revision.assigned_to,
             Revision.created_at,
@@ -3412,14 +3426,17 @@ async def get_owner_revision_report(
         normalized_type = (row.revision_type or "").strip().lower()
         mapped_type = revision_type_map.get(normalized_type, (row.revision_type or "Unknown").strip() or "Unknown")
         active_sales_fab_ids.add(int(row.fab_id))
+        revision_reason, revision_notes = _revision_reason_and_notes(
+            row.revision_reason, row.revision_notes, row.is_completed
+        )
         sales_ct_revisions.append(
             {
                 "revision_id": row.revision_id,
                 "fab_id": row.fab_id,
                 "revision_type": normalized_type or None,
                 "revision_type_label": mapped_type,
-                "revision_reason": row.revision_reason,
-                "revision_notes": row.revision_notes,
+                "revision_reason": revision_reason,
+                "revision_notes": revision_notes,
                 "requested_by": row.requested_by,
                 "requested_by_name": user_name_map.get(row.requested_by, f"User {row.requested_by}" if row.requested_by else None),
                 "assigned_to": row.assigned_to,

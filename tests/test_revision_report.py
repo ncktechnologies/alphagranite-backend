@@ -86,8 +86,16 @@ async def client():
             ])
             ins(Revision, [
                 {"id": f - 15000, "fab_id": f, "revision_type": "cad", "requested_by": 4, "assigned_to": 3,
-                 "is_completed": False, "status_id": 1, "created_at": datetime(2026, 11, 9, f - 15000)}
-                for f in (15001, 15002, 15003, 15004)
+                 "status_id": 1, "created_at": datetime(2026, 11, 9, f - 15000),
+                 "revision_reason": reason, "revision_notes": notes, "is_completed": done}
+                for f, reason, notes, done in [
+                    # Requested by the old Sales CT screen, not yet picked up by the revisor
+                    (15001, None, "PLEASE REMOVE SCRIBE ON PC 1 OF 4", False),
+                    (15002, "FAUCET HOLE IS MISSING FROM BLOCK", "ADDED FAUCET HOLE TO ISLAND SINK", True),
+                    # Submitted by the revisor with no reason on record: the notes are their reply
+                    (15003, "", "Revision complete", True),
+                    (15004, "Remove the bench", None, False),
+                ]
             ])
             ins(ShopRevision, [
                 {"id": 1, "fab_id": 15001, "revision_note": "Sink cutout off", "requested_by": 4, "assigned_to": 3,
@@ -129,3 +137,12 @@ def test_sct_revisions_name_whoever_first_submitted_the_drawing(client):
 def test_shop_revisions_carry_the_original_drafter_too(client):
     shop = _report(client)["shop_revisions"]
     assert [(row["fab_id"], row["original_drafter_name"]) for row in shop] == [(15001, "Eli Cad")]
+
+
+def test_an_open_request_saved_as_notes_shows_as_the_revision_reason(client):
+    by_fab = {row["fab_id"]: row for row in _report(client)["sales_ct_revisions"]}
+    reason_and_notes = lambda fab: (by_fab[fab]["revision_reason"], by_fab[fab]["revision_notes"])
+    assert reason_and_notes(15001) == ("PLEASE REMOVE SCRIBE ON PC 1 OF 4", None)
+    assert reason_and_notes(15002) == ("FAUCET HOLE IS MISSING FROM BLOCK", "ADDED FAUCET HOLE TO ISLAND SINK")
+    assert reason_and_notes(15003) == ("", "Revision complete")
+    assert reason_and_notes(15004) == ("Remove the bench", None)
