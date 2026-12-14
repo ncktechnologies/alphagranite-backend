@@ -43,16 +43,22 @@ async def create_revision(
         if not requester_result.scalar_one_or_none():
             raise error_response("Requesting user not found", 404)
 
+        # What the requester asks for is the revision's reason; revision_notes is the revisor's
+        # reply. The Sales CT screen used to send its note as revision_notes and no reason.
+        reason, notes = revision_data.revision_reason, revision_data.revision_notes
+        if "revision_reason" not in revision_data.model_fields_set and (notes or "").strip():
+            reason, notes = notes, None
+
         # Create revision
         revision = Revision(
             fab_id=revision_data.fab_id,
             revision_type=revision_data.revision_type,
-            revision_reason=revision_data.revision_reason,
+            revision_reason=reason,
             requested_by=revision_data.requested_by,
             assigned_to=revision_data.assigned_to,
             scheduled_start_date=revision_data.scheduled_start_date,
             scheduled_end_date=revision_data.scheduled_end_date,
-            revision_notes=revision_data.revision_notes,
+            revision_notes=notes,
             status_id=1,
             created_at=app_now()
         )
