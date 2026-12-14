@@ -41,6 +41,7 @@ from src.app.database.hcp_payroll import (
 from src.app.interface.generated_schemas import CNCDrafting, CostOfStone, CutList, DraftingSession, InstallCompletion, InstallScheduling, PlanningSection, ResurfaceScheduling, Revision, ShopRevision, Templating
 from src.app.interface.response_wrappers import SuccessResponse, success_response
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.routers.completed_work_report import original_drafter_names
 from src.app.routers.fabs import CUT_PLAN_NAMES, CUT_SAW_PLAN_NAMES, CUT_WJ_PLAN_NAMES, FAB_STAGES, PUNCHOUT_REDIRECT_FAB_TYPES, _active_shop_cut_plan_visibility_filter, _cut_plan_key_expr, _get_shop_current_stage, _pending_cnc_widget_filter, _stage_filter_condition
 from src.app.service.hcp_payroll_ingestion import pay_period_for_pull
 from src.app.service.labor_cost_report_rows import (
@@ -3369,6 +3370,11 @@ async def get_owner_revision_report(
         shop_revision_query = shop_revision_query.where(Account.name.ilike(f"%{account_name.strip()}%"))
     shop_revision_rows = (await db.execute(shop_revision_query)).all()
 
+    # The CAD person who first submitted the FAB's drawing to Sales CT, not whoever holds it now.
+    original_drafter_by_fab = await original_drafter_names(
+        db, {row.fab_id for row in revision_rows} | {row.fab_id for row in shop_revision_rows}
+    )
+
     user_ids: set[int] = set()
     for row in revision_rows:
         if row.requested_by is not None:
@@ -3418,6 +3424,7 @@ async def get_owner_revision_report(
                 "requested_by_name": user_name_map.get(row.requested_by, f"User {row.requested_by}" if row.requested_by else None),
                 "assigned_to": row.assigned_to,
                 "assigned_to_name": user_name_map.get(row.assigned_to, f"User {row.assigned_to}" if row.assigned_to else None),
+                "original_drafter_name": original_drafter_by_fab.get(row.fab_id),
                 "created_at": row.created_at.isoformat() if row.created_at else None,
                 "job_id": row.job_id,
                 "job_number": row.job_number,
@@ -3450,6 +3457,7 @@ async def get_owner_revision_report(
                 "requested_by_name": user_name_map.get(row.requested_by, f"User {row.requested_by}" if row.requested_by else None),
                 "assigned_to": row.assigned_to,
                 "assigned_to_name": user_name_map.get(row.assigned_to, f"User {row.assigned_to}" if row.assigned_to else None),
+                "original_drafter_name": original_drafter_by_fab.get(row.fab_id),
                 "created_at": row.created_at.isoformat() if row.created_at else None,
                 "revision_completed": bool(row.revision_completed),
                 "completed_at": row.completed_at.isoformat() if row.completed_at else None,
