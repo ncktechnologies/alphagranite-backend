@@ -10,7 +10,7 @@ over by the migration) is reported as legacy instead of being credited to anyone
 """
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
-from typing import Callable, Literal, Optional
+from typing import Callable, Iterable, Literal, Optional
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import Select, false, func, not_, or_, select
@@ -42,6 +42,8 @@ router = APIRouter(prefix="/reports/completed-work", tags=["Reports"])
 MIGRATION_USERNAME = "migration_bot"
 MIGRATION_EMAIL = "migration@localhost"
 LEGACY_LABEL = "Legacy (Caspio)"
+# Keeps a long report's FAB lookup under the driver's bind-parameter limit.
+_FAB_ID_BATCH = 5000
 
 
 @dataclass(frozen=True)
@@ -166,6 +168,46 @@ def _int_or_none(value: str) -> Optional[int]:
     return int(value) if value.isdigit() else None
 
 
+def _is_legacy(work, person):
+    """Work nobody here can be credited with: no person on record, the migration's
+    placeholder user, or someone whose account didn't exist yet when it was completed."""
+    return or_(
+        work.c.person_id.is_(None),
+        person.id.is_(None),
+        person.username == MIGRATION_USERNAME,
+        person.email == MIGRATION_EMAIL,
+        person.created_at > work.c.completed_on,  # credited to someone who didn't work here yet
+    )
+
+
+def _full_name(first_name: Optional[str], last_name: Optional[str]) -> Optional[str]:
+    return " ".join(p.strip() for p in (first_name, last_name) if p and p.strip()) or None
+
+
+async def original_drafter_names(db: AsyncSession, fab_ids: Iterable[int]) -> dict[int, str]:
+    """Who first submitted each FAB's drawing to Sales CT, as {fab_id: name}.
+
+    Same rule as the CAD department of this report, so a FAB reassigned to a revisor
+    afterwards still shows the person who drafted it. FABs never drafted are left out.
+    """
+    work = _cad_source().subquery("work")
+    person = aliased(User)
+    ids = sorted({int(fab_id) for fab_id in fab_ids})
+    names: dict[int, str] = {}
+    for start in range(0, len(ids), _FAB_ID_BATCH):
+        rows = await db.execute(
+            select(work.c.fab_id, person.first_name, person.last_name, _is_legacy(work, person).label("is_legacy"))
+            .select_from(work)
+            .join(person, person.id == work.c.person_id, isouter=True)
+            .where(work.c.fab_id.in_(ids[start:start + _FAB_ID_BATCH]))
+        )
+        for row in rows:
+            name = LEGACY_LABEL if row.is_legacy else _full_name(row.first_name, row.last_name)
+            if name:
+                names[row.fab_id] = name
+    return names
+
+
 @router.get("/departments")
 async def list_departments(current_user: User = Depends(get_current_user)):
     return success_response(
@@ -190,13 +232,7 @@ async def completed_work_report(
     dept = DEPARTMENTS[department]
     work = dept.source().subquery("work")
     Person = aliased(User)
-    is_legacy = or_(
-        work.c.person_id.is_(None),
-        Person.id.is_(None),
-        Person.username == MIGRATION_USERNAME,
-        Person.email == MIGRATION_EMAIL,
-        Person.created_at > work.c.completed_on,  # credited to someone who didn't work here yet
-    )
+    is_legacy = _is_legacy(work, Person)
 
     conditions = []
     if start_date:
@@ -264,8 +300,7 @@ async def completed_work_report(
                 "stone_color": row.stone_color,
                 "sqft": float(row.total_sqft) if row.total_sqft is not None else None,
                 "employee_id": None if legacy else row.person_id,
-                "employee_name": LEGACY_LABEL if legacy
-                else (" ".join(p.strip() for p in (row.first_name, row.last_name) if p and p.strip()) or None),
+                "employee_name": LEGACY_LABEL if legacy else _full_name(row.first_name, row.last_name),
                 "is_legacy": legacy,
             }
         )
