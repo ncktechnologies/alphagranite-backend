@@ -3,7 +3,6 @@ from typing import Dict, Any, Optional, List
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.service.file import FileService
-from src.app.utils.config import get_settings
 
 async def enrich_employee_with_profile_image(
     db: AsyncSession, 
@@ -11,8 +10,6 @@ async def enrich_employee_with_profile_image(
 ) -> Dict[str, Any]:
     import logging
     logger = logging.getLogger("employee_enrichment")
-    settings = get_settings()
-    
     if not employee:
         logger.warning("[ENRICH] No employee data provided.")
         return employee
@@ -67,12 +64,12 @@ async def enrich_employee_with_profile_image(
         if file_data and file_data.get("url"):
             result["profile_image_url"] = file_data.get("url")
         else:
-            # If file not found, use default
-            logger.warning(f"[ENRICH] File not found for profile_image_id: {result['profile_image_id']}, using default")
-            result["profile_image_url"] = f"{settings.API_BASE_URL}/static/defaults/profile.png"
+            logger.warning(f"[ENRICH] File not found for profile_image_id: {result['profile_image_id']}")
+            result["profile_image_url"] = None
     else:
-        logger.info("[ENRICH] No profile_image_id, using default profile image URL.")
-        result["profile_image_url"] = f"{settings.API_BASE_URL}/static/defaults/profile.png"
+        # No photo: return null so clients show their own placeholder/initials.
+        # /static is not served by the API, so never build URLs under it.
+        result["profile_image_url"] = None
 
     logger.info(f"[ENRICH] Final enriched employee: {result}")
     return result

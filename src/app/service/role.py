@@ -11,6 +11,7 @@ from src.app.database.role import Role
 from src.app.database.user import User
 from src.app.database.file import File
 from src.app.database.status import Status
+from src.app.service.file import FileService
 from src.app.utils.config import API_BASE_URL
 from src.app.database.user_role import UserRole
 from src.app.utils.helpers import error_response, app_now
@@ -825,7 +826,7 @@ class RoleService:
                     file_result = await db.execute(file_query)
                     file = file_result.scalar_one_or_none()
                     if file:
-                        profile_image_url = f"{API_BASE_URL}/static/uploads/{file.file_path}"
+                        profile_image_url = FileService._build_file_view_url(API_BASE_URL, file.id)
                 
                 members_with_images.append({
                     "id": member.id,
@@ -1016,7 +1017,7 @@ class RoleService:
         for member in members_raw:
             profile_image_url = None
             if member.profile_image_path:
-                profile_image_url = f"{API_BASE_URL}/static/uploads/{member.profile_image_path}"
+                profile_image_url = FileService._build_file_view_url(API_BASE_URL, member.profile_image_id)
             
             members.append({
                 "id": member.id,
