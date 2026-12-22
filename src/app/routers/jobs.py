@@ -243,6 +243,17 @@ async def get_job_sales_persons(
     return success_response(await job_crud.get_job_sales_persons(db), "Sales persons retrieved successfully")
 
 
+@router.get("/jobs/quick-search", response_model=SuccessResponse[List[dict]])
+async def quick_search_jobs(
+    q: str = Query(..., min_length=1, description="Job number, job name or account"),
+    limit: int = Query(8, ge=1, le=25),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("jobs", "read"))
+):
+    """Jobs for the header search (PMVP P3-05). Declared before /jobs/{job_id}."""
+    return success_response(await job_crud.quick_search_jobs(db, q, limit), "Jobs found")
+
+
 @router.get("/jobs/{job_id}", response_model=JobResponse)
 async def get_job(
     job_id: int,

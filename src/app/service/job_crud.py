@@ -179,6 +179,33 @@ def _job_filter_conditions(
     return conditions
 
 
+async def quick_search_jobs(db: AsyncSession, query: str, limit: int = 8) -> List[dict]:
+    """Jobs for the header search (PMVP P3-05): job number (same rule as Manage Jobs, so
+    21076 also finds 21076-A), job name or account. An exact job number comes first, then
+    numbers starting with the search, then the newest job numbers."""
+    term = (query or "").strip()
+    if not term:
+        return []
+    like = f"%{term}%"
+    rows = await db.execute(
+        select(BusinessJob.id, BusinessJob.job_number, BusinessJob.name, Account.name)
+        .outerjoin(Account, BusinessJob.account_id == Account.id)
+        .where(job_number_search_condition(term) | BusinessJob.name.ilike(like) | Account.name.ilike(like))
+        .order_by(
+            (func.lower(BusinessJob.job_number) == term.lower()).desc(),
+            BusinessJob.job_number.ilike(f"{term}%").desc(),  # 21076-A before 121076
+            func.length(BusinessJob.job_number).desc(),
+            BusinessJob.job_number.desc(),
+            BusinessJob.id.desc(),
+        )
+        .limit(limit)
+    )
+    return [
+        {"id": job_id, "job_number": job_number, "name": name, "account_name": account_name}
+        for job_id, job_number, name, account_name in rows.all()
+    ]
+
+
 async def get_job_sales_persons(db: AsyncSession) -> List[dict]:
     """Everyone who is the sales person on at least one job, by name (PMVP P2-07).
     Feeds the Manage Jobs "Sales Person" filter, so it lists only people the filter can match."""
