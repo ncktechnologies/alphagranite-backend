@@ -132,6 +132,67 @@ async def create_job(
         "invoiced_at": job.invoiced_at.isoformat() if job.invoiced_at else None
     }
 
+def _job_filter_conditions(
+    account_id: Optional[int] = None,
+    status_id: Optional[int] = None,
+    priority: Optional[str] = None,
+    need_to_invoice: Optional[bool] = None,
+    search: Optional[str] = None,
+    is_invoiced: Optional[bool] = None,
+    account_name: Optional[str] = None,
+) -> list:
+    """The Manage Jobs filters, shared by the job list and its totals."""
+    conditions = []
+    if account_id is not None:
+        conditions.append(BusinessJob.account_id == account_id)
+    if status_id is not None:
+        conditions.append(BusinessJob.status_id == status_id)
+    if priority:
+        conditions.append(BusinessJob.priority == priority)
+    if need_to_invoice is not None:
+        conditions.append(BusinessJob.need_to_invoice == need_to_invoice)
+
+    if is_invoiced is not None:
+        if is_invoiced:
+            conditions.append(BusinessJob.invoiced_at.is_not(None))
+        else:
+            conditions.append(BusinessJob.invoiced_at.is_(None))
+
+    if search:
+        search_term = f"%{search}%"
+        conditions.append(
+            (BusinessJob.name.ilike(search_term)) |
+            (BusinessJob.job_number.ilike(search_term))
+        )
+
+    if account_name:
+        conditions.append(Account.name.ilike(f"%{account_name}%"))
+    return conditions
+
+
+async def get_jobs_project_value_total(
+    db: AsyncSession,
+    account_id: Optional[int] = None,
+    status_id: Optional[int] = None,
+    priority: Optional[str] = None,
+    need_to_invoice: Optional[bool] = None,
+    search: Optional[str] = None,
+    is_invoiced: Optional[bool] = None,
+    account_name: Optional[str] = None,
+) -> float:
+    """Sum of Project Value across every job matching the filters (all pages), PMVP P1-09.
+    Jobs without a project value add nothing."""
+    query = select(func.coalesce(func.sum(BusinessJob.project_value), 0)).select_from(BusinessJob).outerjoin(
+        Account, BusinessJob.account_id == Account.id
+    )
+    conditions = _job_filter_conditions(
+        account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
+    )
+    if conditions:
+        query = query.where(*conditions)
+    return float((await db.execute(query)).scalar() or 0)
+
+
 async def get_jobs(
     db: AsyncSession,
     skip: int = 0,
@@ -175,33 +236,9 @@ async def get_jobs(
     ).outerjoin(Account, BusinessJob.account_id == Account.id)\
      .outerjoin(User, BusinessJob.sales_person_id == User.id)
     
-    conditions = []
-
-    # Apply filters
-    if account_id is not None:
-        conditions.append(BusinessJob.account_id == account_id)
-    if status_id is not None:
-        conditions.append(BusinessJob.status_id == status_id)
-    if priority:
-        conditions.append(BusinessJob.priority == priority)
-    if need_to_invoice is not None:
-        conditions.append(BusinessJob.need_to_invoice == need_to_invoice)
-
-    if is_invoiced is not None:
-        if is_invoiced:
-            conditions.append(BusinessJob.invoiced_at.is_not(None))
-        else:
-            conditions.append(BusinessJob.invoiced_at.is_(None))
-
-    if search:
-        search_term = f"%{search}%"
-        conditions.append(
-            (BusinessJob.name.ilike(search_term)) |
-            (BusinessJob.job_number.ilike(search_term))
-        )
-
-    if account_name:
-        conditions.append(Account.name.ilike(f"%{account_name}%"))
+    conditions = _job_filter_conditions(
+        account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
+    )
 
     if conditions:
         query = query.where(*conditions)

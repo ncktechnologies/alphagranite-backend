@@ -206,12 +206,25 @@ async def get_jobs(
         for job in jobs:
             job["notes"] = notes_by_job.get(job.get("id"), [])
     
+    project_value_total = await job_crud.get_jobs_project_value_total(
+        db,
+        account_id=account_id,
+        status_id=status_id,
+        priority=priority,
+        need_to_invoice=need_to_invoice,
+        search=search,
+        is_invoiced=is_invoiced,
+        account_name=account_name,
+    )
+
     page = (skip // limit) + 1 if limit > 0 else 1
     response_data = {
         "total": total,
         "page": page,
         "per_page": limit,
         "data": jobs,
+        # Across every job matching the filters, not just this page.
+        "totals": {"project_value": round(project_value_total, 2)},
     }
 
     return success_response(response_data, "Jobs retrieved successfully")
