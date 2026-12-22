@@ -10,6 +10,7 @@ import sqlalchemy as sa
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
+from src.app.service.fab_flow import stage_after_cut_list
 from src.app.database.slab_smith import SlabSmith
 from src.app.database.sales_ct import SalesCT
 from src.app.database.business_job import BusinessJob
@@ -151,7 +152,7 @@ async def update_slabsmith(
         fab = fab_result.scalar_one_or_none()
         if fab:
             fab.current_stage = "cut_list"
-            fab.next_stage = "final_programming"
+            fab.next_stage = stage_after_cut_list(fab)
             fab.slabsmith_completed_date = app_now()  # ADD THIS
             fab.updated_at = app_now()
             fab.updated_by = current_user.id
@@ -388,7 +389,7 @@ async def set_review_needed_no(
     fab = fab_result.scalar_one_or_none()
     if fab:
         fab.current_stage = "cut_list"
-        fab.next_stage = "final_programming"
+        fab.next_stage = stage_after_cut_list(fab)
         fab.sales_ct_completed_date = app_now()  # ADD THIS
         fab.updated_at = app_now()
         fab.updated_by = current_user.id

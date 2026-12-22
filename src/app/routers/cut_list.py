@@ -6,6 +6,7 @@ from typing import Optional
 
 from src.app.database import get_db
 from src.app.database.fab import Fab
+from src.app.service.fab_flow import requires_final_programming
 from src.app.database.cnc import CNCDrafting
 from src.app.database.fab_notes import FabNotes
 from src.app.database.user import User
@@ -38,7 +39,7 @@ async def _has_completed_cnc_submission(
 
 
 def _requires_final_programming(fab: Fab) -> bool:
-    return fab.final_programming_needed is not False and not fab.fp_not_needed
+    return requires_final_programming(fab)
 
 
 def _requires_cnc_programming(fab: Fab) -> bool:

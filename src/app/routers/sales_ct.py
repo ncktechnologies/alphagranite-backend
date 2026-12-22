@@ -6,6 +6,7 @@ from typing import Optional
 
 from src.app.database import get_db
 from src.app.database.fab import Fab
+from src.app.service.fab_flow import stage_after_cut_list
 from src.app.database.fab_notes import FabNotes
 from src.app.database.user import User
 from src.app.interface.business_schemas import (
@@ -81,7 +82,7 @@ async def update_sct_review(
     if review_data.sct_completed:
         fab.sct_completed_date = app_now()
         fab.current_stage = "cut_list"
-        fab.next_stage = "final_programming"
+        fab.next_stage = stage_after_cut_list(fab)
     
     await db.commit()
     await db.refresh(fab)
@@ -201,7 +202,7 @@ async def approve_and_send_to_slabsmith(
         message_suffix = "sent to SlabSmith"
     else:
         fab.current_stage = "cut_list"
-        fab.next_stage = "final_programming"
+        fab.next_stage = stage_after_cut_list(fab)
         message_suffix = "sent to Cut List"
     
     fab.updated_at = app_now()

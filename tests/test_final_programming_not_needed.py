@@ -62,3 +62,30 @@ def test_final_programming_queue_skips_fabs_that_do_not_need_it(connection):
 def test_requires_final_programming(fp_needed, fp_not_needed, expected):
     fab = SimpleNamespace(final_programming_needed=fp_needed, fp_not_needed=fp_not_needed)
     assert cut_list._requires_final_programming(fab) is expected
+
+
+# P1-02 "No FP needed": a FAB created with the box ticked goes from the cut list straight to the Shop.
+
+@pytest.mark.parametrize("fp_needed, fp_not_needed, expected", [
+    (True, False, "final_programming"),
+    (False, False, "shop"),   # "No FP needed" ticked when the FAB was created
+    (True, True, "shop"),     # FP marked not needed from the cut list
+    (None, False, "final_programming"),
+])
+def test_stage_after_cut_list(fp_needed, fp_not_needed, expected):
+    from src.app.service.fab_flow import stage_after_cut_list
+
+    fab = SimpleNamespace(final_programming_needed=fp_needed, fp_not_needed=fp_not_needed)
+    assert stage_after_cut_list(fab) == expected
+
+
+@pytest.mark.asyncio
+async def test_no_fp_needed_fab_moves_from_cut_list_to_shop_without_final_programming():
+    fab = SimpleNamespace(
+        id=2, current_stage="cut_list", cutlist_complete=True, cnc_linft=None,
+        final_programming_needed=False, fp_not_needed=False, final_programming_complete=False,
+        next_stage="shop", updated_at=None, updated_by=None,
+    )
+    moved = await cut_list._transition_to_shop_if_cutlist_complete(db=None, fab=fab, user_id=7)
+    assert moved is True
+    assert (fab.current_stage, fab.next_stage, fab.updated_by) == ("shop", None, 7)
