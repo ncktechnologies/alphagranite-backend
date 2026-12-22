@@ -6,6 +6,7 @@ from datetime import datetime
 from src.app.database import get_db
 from src.app.database.fab import Fab
 from src.app.database.slab_smith import SlabSmithSession, SlabSmithSessionNote
+from src.app.service.user_names import user_names_by_id
 from src.app.database.user import User
 from src.app.interface.business_schemas import SlabSmithSessionUpdate
 from src.app.middleware.jwt_auth import get_current_user
@@ -357,6 +358,7 @@ async def get_slabsmith_session_history(
             .order_by(SlabSmithSessionNote.timestamp.asc(), SlabSmithSessionNote.id.asc())
         )
     ).scalars().all()
+    names = await user_names_by_id(db, [s.user_id for s in sessions] + [n.user_id for n in notes])
 
     notes_by_session_id: dict[int, list[dict]] = {}
     for n in notes:
@@ -369,6 +371,7 @@ async def get_slabsmith_session_history(
                 "sqft_completed": n.sqft_completed,
                 "work_percentage_done": n.work_percentage_done,
                 "user_id": n.user_id,
+                "user_name": names.get(n.user_id),
             }
         )
 
@@ -388,6 +391,7 @@ async def get_slabsmith_session_history(
                 "session_id": session.id,
                 "fab_id": session.fab_id,
                 "user_id": session.user_id,
+                "user_name": names.get(session.user_id),
                 "status": session.status,
                 "session_start_time": session.session_start_time.isoformat() if session.session_start_time else None,
                 "session_end_time": session.session_end_time.isoformat() if session.session_end_time else None,

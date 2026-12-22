@@ -1461,6 +1461,8 @@ class DraftingSessionNoteResponse(BaseModel):
     note: Optional[str]
     sqft_drafted: Optional[str]
     work_percentage_done: Optional[int]
+    user_id: Optional[int] = None
+    user_name: Optional[str] = None
 
 
 class DraftingSessionResponse(BaseModel):
@@ -1476,6 +1478,7 @@ class DraftingSessionResponse(BaseModel):
     current_pause_start_time: Optional[datetime]
     total_pause_duration: int  # in seconds
     notes: List[DraftingSessionNoteResponse]
+    drafter_name: Optional[str] = None
 
 
 class DraftingSessionHistoryResponse(BaseModel):
@@ -1874,6 +1877,8 @@ class CNCDraftingSessionNoteResponse(BaseModel):
     note: Optional[str] = None
     sqft_drafted: Optional[str] = None
     work_percentage_done: Optional[int] = None
+    user_id: Optional[int] = None
+    user_name: Optional[str] = None
 
 
 class CNCDraftingSessionResponse(BaseModel):
@@ -1889,6 +1894,7 @@ class CNCDraftingSessionResponse(BaseModel):
     current_pause_start_time: Optional[datetime] = None
     total_pause_duration: int
     notes: List[CNCDraftingSessionNoteResponse]
+    drafter_name: Optional[str] = None
 
 
 class CNCDraftingSessionHistoryResponse(BaseModel):

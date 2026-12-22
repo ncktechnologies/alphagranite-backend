@@ -13,6 +13,7 @@ from src.app.database.business_job import BusinessJob
 from src.app.database.drafting import Drafting
 from src.app.database.pre_draft_review import PreDraftReview
 from src.app.database.drafting import DraftingSession, DraftingSessionNote
+from src.app.service.user_names import user_names_by_id
 from src.app.interface.business_schemas import (
     DraftingCreate,
     DraftingUpdate,
@@ -422,9 +423,11 @@ async def get_drafting_session_history(
         .order_by(DraftingSession.created_at.desc())
     )
     sessions = sessions_result.scalars().all()
+    names = await user_names_by_id(db, (s.drafter_id for s in sessions))
     
     session_responses = []
     for session in sessions:
+        drafter_name = names.get(session.drafter_id)
         # Fetch notes for each session
         notes_result = await db.execute(
             select(DraftingSessionNote)
@@ -448,13 +451,17 @@ async def get_drafting_session_history(
                 work_percentage_done=session.work_percentage_done,
                 current_pause_start_time=session.current_pause_start_time,
                 total_pause_duration=session.total_pause_duration,
+                drafter_name=drafter_name,
                 notes=[
                     DraftingSessionNoteResponse(
                         timestamp=strip_timezone(n.timestamp),
                         action=n.action,
                         note=n.note,
                         sqft_drafted=n.sqft_drafted,
-                        work_percentage_done=n.work_percentage_done
+                        work_percentage_done=n.work_percentage_done,
+                        # A drafting session belongs to one drafter, who records every action in it.
+                        user_id=session.drafter_id,
+                        user_name=drafter_name,
                     ) for n in notes
                 ]
             )

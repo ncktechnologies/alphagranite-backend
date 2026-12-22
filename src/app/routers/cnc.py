@@ -11,6 +11,7 @@ from src.app.database.user import User
 from src.app.database.fab import Fab
 from src.app.database.business_job import BusinessJob
 from src.app.database.cnc import CNCDrafting, CNCDraftingSession, CNCDraftingSessionNote
+from src.app.service.user_names import user_names_by_id
 from src.app.database.file import File
 from src.app.interface.business_schemas import (
     CNCDraftingCreate,
@@ -392,9 +393,11 @@ async def get_cnc_session_history(
         .order_by(CNCDraftingSession.created_at.desc())
     )
     sessions = sessions_result.scalars().all()
+    names = await user_names_by_id(db, (s.drafter_id for s in sessions))
 
     session_responses = []
     for session in sessions:
+        drafter_name = names.get(session.drafter_id)
         notes_result = await db.execute(
             select(CNCDraftingSessionNote)
             .where(CNCDraftingSessionNote.session_id == session.id)
@@ -417,6 +420,7 @@ async def get_cnc_session_history(
                 work_percentage_done=session.work_percentage_done,
                 current_pause_start_time=session.current_pause_start_time,
                 total_pause_duration=session.total_pause_duration,
+                drafter_name=drafter_name,
                 notes=[
                     CNCDraftingSessionNoteResponse(
                         timestamp=strip_timezone(n.timestamp),
@@ -424,6 +428,9 @@ async def get_cnc_session_history(
                         note=n.note,
                         sqft_drafted=n.sqft_drafted,
                         work_percentage_done=n.work_percentage_done,
+                        # A CNC session belongs to one programmer, who records every action in it.
+                        user_id=session.drafter_id,
+                        user_name=drafter_name,
                     )
                     for n in notes
                 ],
