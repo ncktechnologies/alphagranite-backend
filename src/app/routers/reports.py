@@ -43,6 +43,7 @@ from src.app.interface.response_wrappers import SuccessResponse, success_respons
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers.completed_work_report import original_drafter_names
 from src.app.routers.fabs import CUT_PLAN_NAMES, CUT_SAW_PLAN_NAMES, CUT_WJ_PLAN_NAMES, FAB_STAGES, PUNCHOUT_REDIRECT_FAB_TYPES, _active_shop_cut_plan_visibility_filter, _cut_plan_key_expr, _get_shop_current_stage, _pending_cnc_widget_filter, _stage_filter_condition
+from src.app.service.business_days import business_days_between, business_days_between_count_partial_day_as_full
 from src.app.service.hcp_payroll_ingestion import pay_period_for_pull
 from src.app.service.labor_cost_report_rows import (
     FABRICATION_TITLE,
@@ -517,28 +518,6 @@ def _parse_month_input(month_value: str) -> Optional[int]:
             return idx
 
     return None
-
-
-def _days_between(start_value: Optional[datetime], end_value: Optional[datetime]) -> Optional[int]:
-    if start_value is None or end_value is None:
-        return None
-    return max((end_value.date() - start_value.date()).days, 0)
-
-
-def _days_between_count_partial_day_as_full(
-    start_value: Optional[datetime],
-    end_value: Optional[datetime],
-) -> Optional[int]:
-    """Return elapsed days where any positive partial day counts as one full day."""
-    if start_value is None or end_value is None:
-        return None
-
-    delta = end_value - start_value
-    if delta <= timedelta(0):
-        return 0
-
-    full_days = delta.days
-    return full_days if delta == timedelta(days=full_days) else full_days + 1
 
 
 def _apply_datetime_filters(filters: list, field, start_dt: Optional[datetime], end_dt: Optional[datetime]) -> None:
@@ -7232,16 +7211,17 @@ async def get_owner_turnaround_times_report(
         cut_end_date,
         fab_complete_date,
     ) in records:
-        predraft_days = _days_between(template_date, predraft_date)
-        # Draft stage should count any positive partial day (e.g. minutes) as 1 day.
-        draft_days = _days_between_count_partial_day_as_full(predraft_date, draft_date)
-        slabsmith_days = _days_between(draft_date, slabsmith_date)
-        revision_days = _days_between(revision_start_date, revision_date)
-        sct_days = _days_between(draft_date, sct_date)
-        final_prog_days = _days_between(sct_date, final_prog_date)
-        cnc_days = _days_between(final_prog_date, cnc_date)
-        cut_days = _days_between(cut_date, cut_end_date)
-        fab_days = _days_between(cut_end_date, fab_complete_date)
+        predraft_days = business_days_between(template_date, predraft_date)
+        # Stage days are working days (Mon-Fri): weekends don't count (PMVP P1-06).
+        # Draft stage should count any positive partial weekday (e.g. minutes) as 1 day.
+        draft_days = business_days_between_count_partial_day_as_full(predraft_date, draft_date)
+        slabsmith_days = business_days_between(draft_date, slabsmith_date)
+        revision_days = business_days_between(revision_start_date, revision_date)
+        sct_days = business_days_between(draft_date, sct_date)
+        final_prog_days = business_days_between(sct_date, final_prog_date)
+        cnc_days = business_days_between(final_prog_date, cnc_date)
+        cut_days = business_days_between(cut_date, cut_end_date)
+        fab_days = business_days_between(cut_end_date, fab_complete_date)
 
         total_days = sum(
             value or 0
@@ -7584,7 +7564,7 @@ async def get_owner_service_level_report(
             if completion_date is not None and completion_date <= due_date:
                 on_time_count += 1
 
-        cycle_day = _days_between(template_completed_at, completion_date)
+        cycle_day = business_days_between(template_completed_at, completion_date)
         if cycle_day is not None:
             cycle_days.append(cycle_day)
 
@@ -7839,8 +7819,8 @@ async def get_owner_service_level_report(
         if stage_anchor is None:
             continue
 
-        days_since_template = _days_between(template_completed_at, now_dt)
-        days_in_stage = max((now_dt.date() - stage_anchor.date()).days, 0)
+        days_since_template = business_days_between(template_completed_at, now_dt)
+        days_in_stage = business_days_between(stage_anchor, now_dt)
         sla = _sla_for(fab_type, stage_name)
         target_days = float(sla["target_days"])
         at_risk_days = float(sla["at_risk_days"])
