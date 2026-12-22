@@ -486,6 +486,7 @@ class FabResponse(BaseModel):
     template_review_complete: Optional[bool] = None
     template_completed_date: Optional[datetime] = None
     shop_est_completion_date: Optional[datetime] = None
+    shop_est_completion_cleared_at: Optional[datetime] = None
     redo_total_sqft: Optional[float] = None
     redo_department: Optional[int] = None
     cost_per_sqft: Optional[float] = None

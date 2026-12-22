@@ -46,6 +46,7 @@ from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
 from src.app.utils.permissions import PermissionChecker
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
+from src.app.database.audit_trail import AuditTrail
 from src.app.service import fab_removal
 
 
@@ -500,10 +501,17 @@ def _compute_fab_progress_fields(plans: List[dict]) -> tuple[Optional[str], floa
 def _coalesce_shop_est_completion_date(
     shop_est_completion_date: Optional[str],
     plans: List[dict],
+    cleared_at=None,
 ) -> Optional[str]:
-    """Use stored shop estimate date first; otherwise derive from latest shop plan scheduled end."""
+    """Use stored shop estimate date first; otherwise derive from latest shop plan scheduled end.
+
+    A date someone deliberately cleared (cleared_at set) stays empty: the job went wrong
+    and nobody knows when the shop will get to it, so the old plan dates don't count.
+    """
     if shop_est_completion_date:
         return shop_est_completion_date
+    if cleared_at:
+        return None
 
     latest_plan_end: Optional[datetime] = None
     for p in plans:
@@ -1747,6 +1755,7 @@ async def get_fabs_for_cnc_widget(
         f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
             f.get("shop_est_completion_date"),
             plans,
+            f.get("shop_est_completion_cleared_at"),
         )
         f["shop_current_stage"] = _get_shop_current_stage(plans)
 
@@ -2120,6 +2129,7 @@ async def get_fabs_with_shop_est_completion(
         f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
             f.get("shop_est_completion_date"),
             plans,
+            f.get("shop_est_completion_cleared_at"),
         )
         f["shop_current_stage"] = _get_shop_current_stage(plans)
 
@@ -2753,6 +2763,9 @@ async def update_fab(
             new_current_stage = value
         setattr(fab, field, value)
 
+    if "shop_est_completion_date" in update_data:
+        _record_shop_est_completion_change(db, fab, previous_est_completion_date, current_user.id)
+
     # AG redo revenue follows its cost per sq ft and redo sq ft (stored negative).
     if is_ag_redo(fab.fab_type) and {"cost_per_sqft", "redo_total_sqft", "total_sqft", "fab_type"} & update_data.keys():
         apply_ag_redo_revenue(fab)
@@ -2789,6 +2802,28 @@ async def update_fab(
     
     # Return the updated FAB with full context (drafter info, notes, etc.)
     return await get_fab(fab_id, db, current_user)
+
+
+def _record_shop_est_completion_change(db: AsyncSession, fab: Fab, previous, user_id: int) -> None:
+    """Clearing the shop est. completion date marks it as cleared and is audited; setting one unmarks it."""
+    if fab.shop_est_completion_date is not None:
+        fab.shop_est_completion_cleared_at = None
+        return
+    now = app_now()
+    fab.shop_est_completion_cleared_at = now
+    previous_value = previous.date().isoformat() if isinstance(previous, datetime) else previous
+    db.add(AuditTrail(
+        activity_message=f"FAB {fab.id} shop est. completion date cleared (was {previous_value or 'not set'})",
+        operation="shop_est_completion_cleared",
+        user_id=user_id,
+        resource_type="fab",
+        activity_table_name=Fab.__tablename__,
+        record_id=fab.id,
+        changed_fields=["shop_est_completion_date"],
+        old_values={"shop_est_completion_date": previous_value},
+        new_values={"shop_est_completion_date": None},
+        created_at=now,
+    ))
 
 
 async def _include_removed_fabs_if_requested(db: AsyncSession, status_id: Optional[int]) -> None:
@@ -6198,6 +6233,7 @@ async def get_resurface_schedule(
         fab_dict["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
             stored_shop_est,
             plans,
+            fab.shop_est_completion_cleared_at,
         )
         
         # Compute progress fields from plans
