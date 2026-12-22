@@ -1237,7 +1237,7 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[Literal["fab_id_desc", "job_number_desc"]] = Query(None, description="Override the stage ordering: 'fab_id_desc' (newest FABs first) or 'job_number_desc'"),
+    sort_by: Optional[Literal["fab_id_desc", "job_number_desc", "on_hold_first", "on_hold_last"]] = Query(None, description="Override the stage ordering: 'fab_id_desc' (newest FABs first), 'job_number_desc', or 'on_hold_first'/'on_hold_last' (on-hold FABs grouped first or last)"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -4464,6 +4464,10 @@ SORT_ORDERS = {
         BusinessJob.job_number.desc().nullslast(),
         Fab.id.desc(),
     ),
+    # View All Fabs' ON HOLD column: on-hold FABs (status_id 0) grouped first or last
+    # across every page, newest FAB first within each group.
+    "on_hold_first": (sa.case((Fab.status_id == 0, 0), else_=1), Fab.id.desc()),
+    "on_hold_last": (sa.case((Fab.status_id == 0, 1), else_=0), Fab.id.desc()),
 }
 
 

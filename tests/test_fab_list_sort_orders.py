@@ -1,3 +1,5 @@
+import re
+
 import src.app.database.model_registry  # noqa: F401
 from sqlalchemy import select
 from sqlalchemy.dialects import postgresql
@@ -56,3 +58,12 @@ def test_sct_queue_orders_revised_fabs_by_revision_submission():
                        .compile(dialect=postgresql.dialect())).split())
     assert "ORDER BY greatest(fabs.draft_completed_date, (SELECT max(revisions.actual_end_date)" in sql
     assert "revisions.is_completed IS true" in sql
+
+
+def test_view_all_fabs_groups_on_hold_fabs_first_or_last_across_pages():
+    first = compiled("on_hold_first")
+    assert re.search(r"ORDER BY CASE WHEN \(fabs.status_id = \S+\) THEN \S+ ELSE \S+ END, fabs.id DESC", first)
+    # Ordered when picking the page (so it holds across pages) and again for the page's rows.
+    assert first.count("ORDER BY CASE WHEN (fabs.status_id") == 2
+    assert compiled("on_hold_last").count("ORDER BY CASE WHEN (fabs.status_id") == 2
+    assert "fabs.updated_at ASC" not in first
