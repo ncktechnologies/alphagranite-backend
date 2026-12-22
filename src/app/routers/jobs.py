@@ -153,6 +153,7 @@ async def get_jobs(
     is_invoiced: Optional[bool] = Query(None, description="Filter by invoiced status (true=invoiced, false=not invoiced)"),
     search: Optional[str] = Query(None, description="Search by job name or job number"),
     account_name: Optional[str] = Query(None, description="Search by account name"),
+    sales_person_id: Optional[int] = Query(None, description="Filter by the job's sales person (user ID)"),
     include_notes: bool = Query(False, description="Include job notes in response"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(PermissionChecker("jobs", "read"))
@@ -169,6 +170,7 @@ async def get_jobs(
         search,
         is_invoiced,
         account_name=account_name,
+        sales_person_id=sales_person_id,
     )
     
     # If include_notes is True, fetch notes for each job
@@ -215,6 +217,7 @@ async def get_jobs(
         search=search,
         is_invoiced=is_invoiced,
         account_name=account_name,
+        sales_person_id=sales_person_id,
     )
 
     page = (skip // limit) + 1 if limit > 0 else 1
@@ -228,6 +231,16 @@ async def get_jobs(
     }
 
     return success_response(response_data, "Jobs retrieved successfully")
+
+
+@router.get("/jobs/sales-persons", response_model=SuccessResponse[List[dict]])
+async def get_job_sales_persons(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("jobs", "read"))
+):
+    """Sales people who have at least one job, for the Manage Jobs filter (PMVP P2-07).
+    Declared before /jobs/{job_id} so the path isn't read as a job ID."""
+    return success_response(await job_crud.get_job_sales_persons(db), "Sales persons retrieved successfully")
 
 
 @router.get("/jobs/{job_id}", response_model=JobResponse)

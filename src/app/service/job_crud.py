@@ -146,9 +146,12 @@ def _job_filter_conditions(
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
     account_name: Optional[str] = None,
+    sales_person_id: Optional[int] = None,
 ) -> list:
     """The Manage Jobs filters, shared by the job list and its totals."""
     conditions = []
+    if sales_person_id is not None:
+        conditions.append(BusinessJob.sales_person_id == sales_person_id)
     if account_id is not None:
         conditions.append(BusinessJob.account_id == account_id)
     if status_id is not None:
@@ -176,6 +179,19 @@ def _job_filter_conditions(
     return conditions
 
 
+async def get_job_sales_persons(db: AsyncSession) -> List[dict]:
+    """Everyone who is the sales person on at least one job, by name (PMVP P2-07).
+    Feeds the Manage Jobs "Sales Person" filter, so it lists only people the filter can match."""
+    query = (
+        select(User.id, User.first_name, User.last_name)
+        .join(BusinessJob, BusinessJob.sales_person_id == User.id)
+        .distinct()
+        .order_by(User.first_name, User.last_name)
+    )
+    rows = (await db.execute(query)).all()
+    return [{"id": r.id, "name": f"{r.first_name} {r.last_name}".strip()} for r in rows]
+
+
 async def get_jobs_project_value_total(
     db: AsyncSession,
     account_id: Optional[int] = None,
@@ -185,6 +201,7 @@ async def get_jobs_project_value_total(
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
     account_name: Optional[str] = None,
+    sales_person_id: Optional[int] = None,
 ) -> float:
     """Sum of Project Value across every job matching the filters (all pages), PMVP P1-09.
     Jobs without a project value add nothing."""
@@ -193,6 +210,7 @@ async def get_jobs_project_value_total(
     )
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
+        sales_person_id=sales_person_id,
     )
     if conditions:
         query = query.where(*conditions)
@@ -210,7 +228,7 @@ async def get_jobs(
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
     account_name: Optional[str] = None,
-
+    sales_person_id: Optional[int] = None,
 ) -> tuple[List[dict], int]:
     """
     Get list of jobs with optional filtering and pagination.
@@ -226,6 +244,7 @@ async def get_jobs(
         search: Search term for job name or job number
         is_invoiced: Filter by invoiced status (true/false)
         account_name: Search term for account name
+        sales_person_id: Filter by the job's sales person (user ID)
         
     Returns:
         Tuple of (jobs list with account details, total count)
@@ -244,6 +263,7 @@ async def get_jobs(
     
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
+        sales_person_id=sales_person_id,
     )
 
     if conditions:
