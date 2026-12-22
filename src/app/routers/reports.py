@@ -248,7 +248,8 @@ async def get_ag_redo_report(
             redo_sqft_raw_value = _to_float(sqft)
         redo_sqft_value = round(redo_sqft_raw_value, 2)
         total_cost = round(_to_float(cost_per_sqft_raw) * redo_sqft_raw_value * 2.1, 2)
-        cost_of_stone_value = round(_to_float(cost_of_stone_raw), 2)
+        # A cleared cost of stone is unknown, not $0: keep it null so it shows as "—" (P1-13).
+        cost_of_stone_value = round(_to_float(cost_of_stone_raw), 2) if _has_value(cost_of_stone_raw) else None
 
         info_parts = [
             account_name,
@@ -292,7 +293,9 @@ async def get_ag_redo_report(
     summary = {
         "total_sqft": round(sum(_to_float(row.get("redo_total_sqft")) for row in data), 2),
         "total_cost": round(sum(_to_float(row.get("total_cost")) for row in data), 2),
-        "total_cost_of_stone": round(sum(_to_float(row.get("cost_of_stone")) for row in data), 2),
+        # Totals use only known costs; rows without one don't count as $0.
+        "total_cost_of_stone": round(sum(row["cost_of_stone"] for row in data if row.get("cost_of_stone") is not None), 2),
+        "cost_of_stone_known_count": sum(1 for row in data if row.get("cost_of_stone") is not None),
     }
 
     return success_response(
@@ -543,6 +546,11 @@ def _apply_datetime_filters(filters: list, field, start_dt: Optional[datetime], 
         filters.append(field >= start_dt)
     if end_dt is not None:
         filters.append(field <= end_dt)
+
+
+def _has_value(value) -> bool:
+    """False for None and blank strings (a cleared form field), True for anything else, 0 included."""
+    return value is not None and str(value).strip() != ""
 
 
 def _to_float(value) -> float:
