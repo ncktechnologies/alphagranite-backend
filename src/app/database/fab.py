@@ -101,3 +101,8 @@ class Fab(SQLModel, table=True):
     shop_est_completion_date: Optional[datetime] = Field(default=None, description="Estimated completion date for shop")
     is_migrated: bool = Field(default=False, description="Imported by the legacy data migration, not created in Odyssey")
     migration_source: Optional[str] = Field(default=None, max_length=50, description="Legacy system the FAB was imported from (e.g. 'caspio')")
+
+
+# Registers the listener that hides deleted/archived FABs from ORM queries.
+# Imported here (after Fab is defined) so it is active wherever Fab is used.
+from src.app.database import fab_visibility  # noqa: E402,F401

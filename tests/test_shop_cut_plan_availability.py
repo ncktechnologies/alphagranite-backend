@@ -82,9 +82,12 @@ async def test_completed_shop_plans_remain_visible_until_shop_estimate_is_set():
                 id INTEGER PRIMARY KEY,
                 current_stage VARCHAR,
                 cutlist_complete BOOLEAN,
-                shop_est_completion_date DATETIME
+                shop_est_completion_date DATETIME,
+                status_id INTEGER DEFAULT 1
             )
         """))
+        # Every Fab query also hides deleted/archived FABs by status slug (database/fab_visibility.py).
+        await connection.execute(text("CREATE TABLE status (value_id INTEGER, slug VARCHAR)"))
         await connection.execute(text("""
             CREATE TABLE shop_cut_plans (
                 id INTEGER PRIMARY KEY,
@@ -93,7 +96,7 @@ async def test_completed_shop_plans_remain_visible_until_shop_estimate_is_set():
             )
         """))
         await connection.execute(text("""
-            INSERT INTO fabs VALUES
+            INSERT INTO fabs (id, current_stage, cutlist_complete, shop_est_completion_date) VALUES
                 (1, 'shop', 1, NULL),
                 (2, 'shop', 1, '2026-09-04 12:00:00'),
                 (3, 'shop', 1, '2026-09-04 12:00:00')

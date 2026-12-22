@@ -36,13 +36,17 @@ from src.app.interface.generated_schemas import InstallCompletion, ResurfaceSche
 from src.app.interface.generated_schemas import ShopRevision
 
 from src.app.interface.business_schemas import (
-    FabCreate, FabUpdate, FabResponse, FabStageUpdate, ResurfaceSchedulingResponse, InstallSchedulingResponse
+    FabCreate, FabUpdate, FabResponse, FabStageUpdate, ResurfaceSchedulingResponse, InstallSchedulingResponse,
+    FabRemovalRequest,
 )
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.utils.helpers import app_now, to_app_tz, app_today
 from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
+from src.app.utils.permissions import PermissionChecker
+from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
+from src.app.service import fab_removal
 
 
 
@@ -1200,6 +1204,7 @@ async def get_fabs(
     drafter_id: Optional[int] = Query(None, ge=0, description="Filter by drafter/programmer ID; 0 = no drafter assigned"),
     revisor_id: Optional[int] = Query(None, ge=0, description="Revisions widget: latest drafting assignee; 0 = unassigned"),
     status_id: Optional[int] = Query(None, description="Filter by status ID"),
+    status_slug: Optional[str] = Query(None, description="Filter by status slug (e.g. archived); used when status_id is not given"),
     current_stage: Optional[str] = Query(None, description="Filter by current stage"),
     next_stage: Optional[str] = Query(None, description="Filter by next stage"),
     schedule_start_date: Optional[date] = Query(None, description="Filter FABs scheduled on or after this date (YYYY-MM-DD)"),
@@ -1227,6 +1232,17 @@ async def get_fabs(
     current_user: User = Depends(get_current_user)
 ):
     """Get list of fabs with optional filtering and pagination"""
+
+    if status_id is None and status_slug:
+        status_id = (await db.execute(
+            select(Status.value_id).where(Status.slug == status_slug.strip().lower())
+        )).scalar_one_or_none()
+        if status_id is None:
+            raise HTTPException(status_code=400, detail=f"Unknown status '{status_slug}'")
+
+    # Deleted/archived FABs are hidden everywhere unless asked for by their status
+    # (e.g. View All Fabs filtered to "Archived", to restore one).
+    await _include_removed_fabs_if_requested(db, status_id)
 
     normalized_install_status = install_status.strip().lower() if isinstance(install_status, str) else None
     if normalized_install_status == "completed":
@@ -2422,6 +2438,9 @@ async def get_fab(
     current_user: User = Depends(get_current_user)
 ):
     """Get a specific fab by ID with related data"""
+    # A single FAB stays viewable after delete/archive so its details can show
+    # that state (and offer Restore for an archived one).
+    db.info[INCLUDE_REMOVED_FABS] = True
     # Use a join query to get all related data in one go
     # Use aliased User for sales_person, technician, drafter, and drafter_assigned_by to avoid conflicts
     from sqlalchemy.orm import aliased
@@ -2611,6 +2630,14 @@ async def get_fab(
     # Add operator files
     fab_dict["operator_files"] = await _get_operator_files_for_fab(db, fab_id)
 
+    fab_dict["status_slug"] = (await db.execute(
+        select(Status.slug).where(Status.value_id == fab_dict.get("status_id"))
+    )).scalar_one_or_none()
+    fab_dict["removal"] = (
+        await fab_removal.latest_removal_info(db, fab_id)
+        if fab_dict["status_slug"] in REMOVED_FAB_STATUS_SLUGS else None
+    )
+
     message = "Fab fetched successfully"
     if fab_dict.get("current_stage") == "templating" and fab_dict.get("updated_at") is None:
         # Just created (no updates yet)
@@ -2764,28 +2791,76 @@ async def update_fab(
     return await get_fab(fab_id, db, current_user)
 
 
-@router.delete("/fabs/{fab_id}", status_code=204)
+async def _include_removed_fabs_if_requested(db: AsyncSession, status_id: Optional[int]) -> None:
+    if status_id is None:
+        return
+    removed = (await db.execute(
+        select(Status.value_id).where(Status.slug.in_(REMOVED_FAB_STATUS_SLUGS))
+    )).scalars().all()
+    if status_id in removed:
+        db.info[INCLUDE_REMOVED_FABS] = True
+
+
+async def _run_fab_removal(db: AsyncSession, fab_id: int, action: str, reason: Optional[str], user_id: int, path: str) -> dict:
+    try:
+        summary = await fab_removal.remove_fab(db, fab_id, action, reason or "", user_id, request_path=path)
+    except fab_removal.FabRemovalError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    await db.commit()
+    return summary.as_dict()
+
+
+@router.delete("/fabs/{fab_id}", response_model=SuccessResponse[dict])
 async def delete_fab(
     fab_id: int,
+    payload: Optional[FabRemovalRequest] = None,
+    reason: Optional[str] = Query(None, description="Why the FAB is deleted (or send it in the body)"),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(PermissionChecker("fab", "delete")),
 ):
-    """Delete a fab (soft delete by setting status to deleted)"""
-    
-    result = await db.execute(select(Fab).where(Fab.id == fab_id))
-    fab = result.scalar_one_or_none()
-    
-    if not fab:
-        raise HTTPException(status_code=404, detail="Fab not found")
-    
-    # Soft delete by setting status to deleted (assuming status_id 3 is deleted)
-    fab.status_id = 3  # Deleted status
-    fab.updated_at = app_now()
-    fab.updated_by = current_user.id
-    
+    """Delete a FAB after a scope change, from any stage.
+
+    Soft delete: rows are kept, but the FAB disappears from every widget, list,
+    calendar and report. Running timers are stopped, open CAD sessions ended and
+    unfinished shop plans unscheduled. Can't be undone through the API; use
+    archive when the FAB may come back.
+    """
+    data = await _run_fab_removal(
+        db, fab_id, "delete", payload.reason if payload else reason, current_user.id, f"/fabs/{fab_id}"
+    )
+    return success_response(data, "FAB deleted")
+
+
+@router.post("/fabs/{fab_id}/archive", response_model=SuccessResponse[dict])
+async def archive_fab(
+    fab_id: int,
+    payload: FabRemovalRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("fab", "delete")),
+):
+    """Archive a FAB: hidden everywhere like a delete, but it can be restored."""
+    data = await _run_fab_removal(db, fab_id, "archive", payload.reason, current_user.id, f"/fabs/{fab_id}/archive")
+    return success_response(data, "FAB archived")
+
+
+@router.post("/fabs/{fab_id}/restore", response_model=SuccessResponse[dict])
+async def restore_archived_fab(
+    fab_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(PermissionChecker("fab", "delete")),
+):
+    """Restore an archived FAB to the status it had before; it reappears in its stage."""
+    try:
+        fab = await fab_removal.restore_fab(db, fab_id, current_user.id, request_path=f"/fabs/{fab_id}/restore")
+    except fab_removal.FabRemovalError as exc:
+        await db.rollback()
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
     await db.commit()
-    
-    return None
+    return success_response(
+        {"fab_id": fab.id, "status_id": fab.status_id, "current_stage": fab.current_stage},
+        "FAB restored",
+    )
 
 
 @router.get("/jobs/{job_id}/fabs", response_model=SuccessResponse[List[FabResponse]])

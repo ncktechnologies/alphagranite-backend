@@ -15,6 +15,7 @@ from src.app.database.account import Account
 from src.app.database.business_job import BusinessJob
 from src.app.database.edge import Edge
 from src.app.database.fab import Fab
+from src.app.database.status import Status  # Fab queries filter on removed statuses
 from src.app.database.stone_color import StoneColor
 from src.app.database.stone_thickness import StoneThickness
 from src.app.database.stone_type import StoneType
@@ -23,7 +24,7 @@ from src.app.interface.generated_schemas import Drafting, DraftingSession, Revis
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import reports
 
-TABLES = [User, Account, BusinessJob, StoneType, StoneColor, StoneThickness, Edge, Fab, Templating,
+TABLES = [Status, User, Account, BusinessJob, StoneType, StoneColor, StoneThickness, Edge, Fab, Templating,
           Drafting, DraftingSession, Revision, ShopRevision]
 
 

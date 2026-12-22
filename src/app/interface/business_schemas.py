@@ -312,6 +312,19 @@ class FabCreate(BaseModel):
         return value
 
 
+class FabRemovalRequest(BaseModel):
+    """Delete or archive a FAB: the reason is stored in the audit trail."""
+    reason: str = Field(..., min_length=3, max_length=1000, description="Why the FAB is being removed (e.g. scope of work changed)")
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("Give a reason of at least 3 characters")
+        return value
+
+
 class FabUpdate(BaseModel):
     fab_type: Optional[str] = Field(None, min_length=1, max_length=255)
     sales_person_id: Optional[int] = Field(None, ge=0)
@@ -466,6 +479,8 @@ class FabResponse(BaseModel):
     cost_of_stone_id: Optional[int] = Field(None, description="Cost of stone record ID")
     cost_of_stone: Optional[Decimal] = Field(None, description="Cost of stone amount")
     has_pending_shop_revision: Optional[bool] = None
+    status_slug: Optional[str] = None  # e.g. active, on_hold, archived, deleted
+    removal: Optional[dict] = None  # who deleted/archived the FAB, when and why (null unless removed)
 
     predraft_completed_date: Optional[datetime] = None
     template_review_complete: Optional[bool] = None
