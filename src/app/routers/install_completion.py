@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -72,6 +73,7 @@ async def create_install_completion(
     )
     
     # Update fab stage - mark as completed
+    await assert_no_running_timers_for_stage_move(db, fab, "install_completion")
     fab.current_stage = "install_completion"
     fab.updated_at = app_now()
     fab.updated_by = current_user.id

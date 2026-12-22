@@ -160,6 +160,8 @@ def test_mark_templating_complete_handles_missing_fab(monkeypatch):
 async def test_update_templating_completion_advances_fab_in_response(monkeypatch):
     timestamp = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(templating, "app_now", lambda: timestamp)
+    # The stage-move timer check has its own tests (test_stage_guard.py).
+    monkeypatch.setattr(templating, "assert_no_running_timers_for_stage_move", AsyncMock())
     record = make_templating_record()
     fab = make_templating_fab()
     db = make_mock_db(record, fab)
@@ -182,6 +184,8 @@ async def test_update_templating_completion_advances_fab_in_response(monkeypatch
 async def test_complete_templating_sets_completion_flag_and_advances_fab(monkeypatch):
     timestamp = datetime(2026, 10, 21, 12, tzinfo=timezone.utc)
     monkeypatch.setattr(templating, "app_now", lambda: timestamp)
+    # The stage-move timer check has its own tests (test_stage_guard.py).
+    monkeypatch.setattr(templating, "assert_no_running_timers_for_stage_move", AsyncMock())
     record = make_templating_record()
     fab = make_templating_fab()
     db = make_mock_db(record, fab)

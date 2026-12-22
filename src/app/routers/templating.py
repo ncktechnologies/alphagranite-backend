@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, status, Body
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -51,6 +52,20 @@ def _mark_templating_incomplete(templating, user_id: int) -> None:
     templating.updated_by = user_id
 
 
+def _templating_completion_stage(fab: Optional[Fab]) -> Optional[str]:
+    """The stage completing templating moves *fab* to, or None if it stays put."""
+    if not fab or fab.current_stage != "templating":
+        return None
+    from src.app.routers.fabs import get_next_stage
+
+    return get_next_stage(
+        fab.current_stage,
+        drafting_needed=fab.drafting_needed,
+        slab_smith_ag_needed=fab.slab_smith_ag_needed,
+        slab_smith_cust_needed=fab.slab_smith_cust_needed,
+    )
+
+
 def _mark_templating_complete(templating, fab: Optional[Fab], user_id: int) -> None:
     timestamp = app_now()
     templating.is_completed = True
@@ -68,12 +83,7 @@ def _mark_templating_complete(templating, fab: Optional[Fab], user_id: int) -> N
     if fab.current_stage == "templating":
         from src.app.routers.fabs import get_next_stage
 
-        next_stage = get_next_stage(
-            fab.current_stage,
-            drafting_needed=fab.drafting_needed,
-            slab_smith_ag_needed=fab.slab_smith_ag_needed,
-            slab_smith_cust_needed=fab.slab_smith_cust_needed,
-        )
+        next_stage = _templating_completion_stage(fab)
         if next_stage:
             fab.current_stage = next_stage
             fab.next_stage = get_next_stage(
@@ -174,6 +184,7 @@ async def schedule_templating(
         db.add(templating)
     
     # Update fab: move to templating stage and set next stage to pre_draft_review
+    await assert_no_running_timers_for_stage_move(db, fab, "templating")
     fab.current_stage = "templating"
     fab.next_stage = "pre_draft_review"
     fab.updated_at = app_now()
@@ -287,6 +298,7 @@ async def update_templating(
     fab_result = await db.execute(select(Fab).where(Fab.id == templating.fab_id))
     fab = fab_result.scalar_one_or_none()
     if update_dict.get("is_completed") is True:
+        await assert_no_running_timers_for_stage_move(db, fab, _templating_completion_stage(fab))
         _mark_templating_complete(templating, fab, current_user.id)
     elif update_dict.get("is_completed") is False:
         _mark_templating_incomplete(templating, current_user.id)
@@ -429,7 +441,8 @@ async def complete_templating(
         # Append new notes to existing notes array
         existing_notes = templating.notes or []
         templating.notes = existing_notes + request_data.notes
-    
+
+    await assert_no_running_timers_for_stage_move(db, fab, _templating_completion_stage(fab))
     _mark_templating_complete(templating, fab, current_user.id)
 
     await db.commit()
@@ -503,6 +516,7 @@ async def mark_templating_received(
     
     # Move fab to predraft review stage; next stage respects drafting_needed flag.
     from src.app.routers.fabs import get_next_stage
+    await assert_no_running_timers_for_stage_move(db, fab, "pre_draft_review")
     fab.current_stage = "pre_draft_review"
     fab.next_stage = get_next_stage(
         "pre_draft_review",

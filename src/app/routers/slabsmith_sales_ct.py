@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, or_
 import sqlalchemy as sa
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -152,6 +153,7 @@ async def update_slabsmith(
         fab_result = await db.execute(select(Fab).where(Fab.id == slabsmith.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
             fab.current_stage = "cut_list"
             fab.next_stage = stage_after_cut_list(fab)
             fab.slabsmith_completed_date = app_now()  # ADD THIS
@@ -189,6 +191,7 @@ async def mark_slabsmith_completed(
     fab_result = await db.execute(select(Fab).where(Fab.id == slabsmith.fab_id))
     fab = fab_result.scalar_one_or_none()
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
         fab.current_stage = "sales_ct"
         fab.next_stage = "cut_list"  # Will be cut_list or revision based on review
         fab.slabsmith_completed_date = app_now()  
@@ -389,6 +392,7 @@ async def set_review_needed_no(
     fab_result = await db.execute(select(Fab).where(Fab.id == sales_ct.fab_id))
     fab = fab_result.scalar_one_or_none()
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
         fab.current_stage = "cut_list"
         fab.next_stage = stage_after_cut_list(fab)
         fab.sales_ct_completed_date = app_now()  # ADD THIS
@@ -472,6 +476,7 @@ async def update_revision_type(
         fab_result = await db.execute(select(Fab).where(Fab.id == sales_ct.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            await assert_no_running_timers_for_stage_move(db, fab, "revision")
             fab.current_stage = "revision"
             fab.next_stage = "sales_check"  # Revision loops back to sales check
             fab.updated_at = app_now()

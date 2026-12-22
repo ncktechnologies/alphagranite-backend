@@ -6,6 +6,7 @@ from sqlalchemy import select
 import logging
 from datetime import datetime
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -588,6 +589,7 @@ async def update_cnc_drafting(
             cnc.drafter_end_date = strip_timezone(app_now())
 
         if _should_move_fab_to_shop_after_cnc_completion(fab, cnc_completed=True):
+            await assert_no_running_timers_for_stage_move(db, fab, "shop")
             fab.current_stage = "shop"
             fab.next_stage = None
             fab.updated_at = strip_timezone(app_now())
@@ -640,6 +642,7 @@ async def submit_cnc_draft(
         cnc.drafter_end_date = strip_timezone(app_now())
 
         if _should_move_fab_to_shop_after_cnc_completion(fab, cnc_completed=True):
+            await assert_no_running_timers_for_stage_move(db, fab, "shop")
             fab.current_stage = "shop"
             fab.next_stage = None
             fab.updated_at = strip_timezone(app_now())

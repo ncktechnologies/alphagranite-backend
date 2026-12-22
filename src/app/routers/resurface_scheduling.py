@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -54,6 +55,7 @@ async def create_resurface_scheduling(
     )
     
     # Update fab stage
+    await assert_no_running_timers_for_stage_move(db, fab, "resurface_scheduling")
     fab.current_stage = "resurface_scheduling"
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
@@ -113,6 +115,7 @@ async def update_resurface_scheduling(
         if fab:
             # If resurface is complete and shop date is scheduled, move to install_scheduling
             if fab.shop_date_schedule:
+                await assert_no_running_timers_for_stage_move(db, fab, "install_scheduling")
                 fab.current_stage = "install_scheduling"
                 fab.next_stage = get_next_stage("install_scheduling")
             # else:

@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from typing import Optional
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.fab import Fab
 from src.app.service.fab_flow import stage_after_cut_list
@@ -81,6 +82,7 @@ async def update_sct_review(
     # If SCT completed, check if SlabSmith is needed to determine next stage
     if review_data.sct_completed:
         fab.sct_completed_date = app_now()
+        await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
         fab.current_stage = "cut_list"
         fab.next_stage = stage_after_cut_list(fab)
     
@@ -128,6 +130,7 @@ async def send_to_drafting(
     # Mark as revised and send back to drafting
     fab.revised = True
     fab.sct_completed = False
+    await assert_no_running_timers_for_stage_move(db, fab, "revision")
     fab.current_stage = "revision"
     fab.next_stage = "sales_ct"  # After drafting, comes back to sales_ct
     fab.revision_completed_date = app_now()
@@ -197,10 +200,12 @@ async def approve_and_send_to_slabsmith(
     
     # Check if either SlabSmith workflow is needed to determine next stage.
     if fab.slab_smith_ag_needed or fab.slab_smith_cust_needed:
+        await assert_no_running_timers_for_stage_move(db, fab, "slab_smith_request")
         fab.current_stage = "slab_smith_request"
         fab.next_stage = "cut_list"
         message_suffix = "sent to SlabSmith"
     else:
+        await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
         fab.current_stage = "cut_list"
         fab.next_stage = stage_after_cut_list(fab)
         message_suffix = "sent to Cut List"

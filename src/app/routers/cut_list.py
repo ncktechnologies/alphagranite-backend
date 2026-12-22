@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from typing import Optional
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.fab import Fab
 from src.app.service.fab_flow import requires_final_programming
@@ -136,6 +137,7 @@ async def schedule_shop_date(
         elif is_resurface:
             fab.next_stage = "install_scheduling"
         else:
+            await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
             fab.current_stage = "cut_list"
             fab.next_stage = "final_programming" if _requires_final_programming(fab) else "shop"
 
@@ -209,6 +211,7 @@ async def update_cut_list(
         if update_data.cutlist_complete is not None:
             fab.cutlist_complete = update_data.cutlist_complete
             if update_data.cutlist_complete is True:
+                await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
                 fab.current_stage = "cut_list"
                 fab.next_stage = "shop"
         

@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database.shop_cut_plan import ShopCutPlan
 from src.app.database.work_station import WorkStation
 from src.app.interface.generated_schemas import PlanningSection
@@ -2757,6 +2758,7 @@ async def update_fab(
         fab.drafter_assigned_at = app_now()
         fab.drafting_needed = True  # Set drafting_needed to True when drafter assigned
     
+    await assert_no_running_timers_for_stage_move(db, fab, update_data.get("current_stage"))
     previous_est_completion_date = getattr(fab, "shop_est_completion_date", None)
     for field, value in update_data.items():
         if field == "current_stage":
@@ -3932,6 +3934,7 @@ async def update_fab_stage(
     if not fab:
         return error_response("Fab not found", 404)
     
+    await assert_no_running_timers_for_stage_move(db, fab, stage_data.current_stage)
     fab.current_stage = stage_data.current_stage
     fab.next_stage = get_next_stage(
         stage_data.current_stage,

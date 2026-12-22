@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -55,6 +56,7 @@ async def create_cost_of_stone(
     )
     
     # Update fab stage
+    await assert_no_running_timers_for_stage_move(db, fab, "cost_of_stones")
     fab.current_stage = "cost_of_stones"
     fab.updated_at = app_now()
     fab.updated_by = current_user.id

@@ -62,9 +62,11 @@ async def _created_revision(**payload):
     db = SimpleNamespace(execute=AsyncMock(return_value=result), add=MagicMock(), commit=AsyncMock(),
                          refresh=AsyncMock(), rollback=AsyncMock())
     try:
-        await revisions.create_revision(
-            RevisionCreate(fab_id=9, revision_type="cad", requested_by=4, **payload), db, SimpleNamespace(id=4)
-        )
+        # The stage-move timer check has its own tests (test_stage_guard.py).
+        with patch.object(revisions, "assert_no_running_timers_for_stage_move", AsyncMock()):
+            await revisions.create_revision(
+                RevisionCreate(fab_id=9, revision_type="cad", requested_by=4, **payload), db, SimpleNamespace(id=4)
+            )
     except Exception:
         pass  # response building isn't under test
     return db.add.call_args.args[0]

@@ -5,6 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -115,6 +116,7 @@ async def create_install_scheduling(
     )
     
     # Update fab stage
+    await assert_no_running_timers_for_stage_move(db, fab, "install_scheduling")
     fab.current_stage = "install_scheduling"
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
@@ -188,6 +190,7 @@ async def update_install_scheduling(
     
     # Update FAB's current_stage to install_completion when install scheduling is updated
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "install_completion")
         fab.current_stage = "install_completion"
         fab.next_stage = None  # install_completion is typically the final stage
         fab.updated_at = app_now()
@@ -349,6 +352,7 @@ async def unmark_install_completion(
     # Revert the FAB stage back to install_completion
     fab = (await db.execute(select(Fab).where(Fab.id == fab_id))).scalar_one_or_none()
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "install_completion")
         fab.current_stage = "install_completion"
         fab.next_stage = None  # It's the last stage
         fab.updated_at = app_now()

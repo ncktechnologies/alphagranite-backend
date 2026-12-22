@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select as async_select
 from pydantic import BaseModel, field_validator
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database.fab import Fab
 from src.app.database.job import Job
 from src.app.database import get_db
@@ -493,6 +494,7 @@ async def mark_slabsmith_completed(
     fab_result = await db.execute(async_select(Fab).where(Fab.id == slabsmith.fab_id))
     fab = fab_result.scalar_one_or_none()
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
         fab.current_stage = "sales_ct"
         fab.next_stage = "cut_list"
         fab.slabsmith_completed_date = app_now()

@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -64,6 +65,7 @@ async def create_revision(
         )
 
         # Update fab stage
+        await assert_no_running_timers_for_stage_move(db, fab, "revision")
         fab.current_stage = "revision"
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
@@ -142,6 +144,7 @@ async def update_revision(
         fab = fab_result.scalar_one_or_none()
         
         if fab:
+            await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
             fab.current_stage = "sales_ct"
             fab.next_stage = "cut_list"
             fab.updated_at = app_now()

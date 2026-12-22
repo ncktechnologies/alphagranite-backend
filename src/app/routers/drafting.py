@@ -6,6 +6,7 @@ from sqlalchemy import select
 import logging
 from datetime import datetime, timedelta
 
+from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.database.fab import Fab
@@ -635,6 +636,7 @@ async def update_drafting(
         db.add(fab)
         
         # Update fab stages to sales_ct
+        await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
         fab.current_stage = "sales_ct"
         fab.next_stage = "cut_list"
         fab.draft_completed = True
@@ -695,6 +697,7 @@ async def submit_draft_for_review(
         fab_result = await db.execute(select(Fab).where(Fab.id == drafting.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            await assert_no_running_timers_for_stage_move(db, fab, "sales_check")
             fab.current_stage = "sales_check"  # Move to sales check after drafting
             fab.next_stage = "cut_list"  # Next will be cut_list (or revision if needed)
             fab.updated_at = app_now()
@@ -860,6 +863,7 @@ async def create_pre_draft_review(
         from src.app.routers.fabs import get_next_stage
         db.add(fab)
         if fab.drafting_needed is False:
+            await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
             fab.current_stage = "sales_ct"
             fab.next_stage = get_next_stage(
                 "sales_ct",
@@ -867,6 +871,7 @@ async def create_pre_draft_review(
                 slab_smith_cust_needed=fab.slab_smith_cust_needed,
             )
         else:
+            await assert_no_running_timers_for_stage_move(db, fab, "drafting")
             fab.current_stage = "drafting"
             fab.next_stage = "sales_ct"
         fab.updated_at = app_now()
@@ -911,6 +916,7 @@ async def mark_predraft_review_completed(
 
         # Skip drafting when not needed — go straight to sales_ct.
         if fab.drafting_needed is False:
+            await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
             fab.current_stage = "sales_ct"
             fab.next_stage = get_next_stage(
                 "sales_ct",
@@ -918,6 +924,7 @@ async def mark_predraft_review_completed(
                 slab_smith_cust_needed=fab.slab_smith_cust_needed,
             )
         else:
+            await assert_no_running_timers_for_stage_move(db, fab, "drafting")
             fab.current_stage = "drafting"
             fab.next_stage = "sales_ct"
         fab.updated_at = app_now()
@@ -964,6 +971,7 @@ async def set_predraft_to_redraft(
     fab = fab_result.scalar_one_or_none()
     
     if fab:
+        await assert_no_running_timers_for_stage_move(db, fab, "templating")
         fab.current_stage = "templating"
         fab.next_stage = "pre_draft_review"
         fab.updated_at = app_now()
