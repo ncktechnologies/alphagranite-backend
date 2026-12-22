@@ -1061,6 +1061,16 @@ async def create_fab(
     job = await db.get(BusinessJob, fab_data.job_id)
     if not job:
         return error_response("Job not found", 404)
+    # New FAB IDs only go on Active jobs (not Completed or Inactive ones).
+    active_job_status = (await db.execute(
+        select(Status.value_id).where(Status.slug == "active")
+    )).scalar_one_or_none()
+    if job.status_id != active_job_status:
+        return error_response(
+            f"Job {job.job_number} is not Active, so FAB IDs can't be created on it. "
+            "Set the job back to Active in Manage Jobs first.",
+            400,
+        )
     
     # Sales person validation
     sales_person = await db.get(User, fab_data.sales_person_id)
