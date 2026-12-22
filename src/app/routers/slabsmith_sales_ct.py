@@ -34,6 +34,7 @@ from src.app.utils.helpers import error_response, success_response, app_now, to_
 from src.app.service.notifications import notify_fab_event
 from src.app.utils.timer_guards import assert_no_running_timer_for_reassignment
 from src.app.database.templating import Templating
+from src.app.service.job_crud import job_number_search_condition
 from src.app.routers.fabs import (
     _build_fab_list_query,
     _convert_fab_row_to_dict,
@@ -699,7 +700,7 @@ async def get_pending_slabsmith_fab_ids(
         if type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search
         elif type == "job_number":
-            search_filter = BusinessJob.job_number == search
+            search_filter = job_number_search_condition(search)
         elif type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search}%")
         elif type == "account_name":

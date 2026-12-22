@@ -132,6 +132,12 @@ async def create_job(
         "invoiced_at": job.invoiced_at.isoformat() if job.invoiced_at else None
     }
 
+def job_number_search_condition(search: str):
+    """How Manage Jobs matches a job number: anywhere in it, any case, so "21076" also finds
+    21076-A and 21076-B. FAB lists use the same rule when searching by job number (P1-10)."""
+    return BusinessJob.job_number.ilike(f"%{search}%")
+
+
 def _job_filter_conditions(
     account_id: Optional[int] = None,
     status_id: Optional[int] = None,
@@ -162,7 +168,7 @@ def _job_filter_conditions(
         search_term = f"%{search}%"
         conditions.append(
             (BusinessJob.name.ilike(search_term)) |
-            (BusinessJob.job_number.ilike(search_term))
+            job_number_search_condition(search)
         )
 
     if account_name:

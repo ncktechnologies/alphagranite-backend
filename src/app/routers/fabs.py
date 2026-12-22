@@ -48,6 +48,7 @@ from src.app.utils.permissions import PermissionChecker
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
 from src.app.database.audit_trail import AuditTrail
 from src.app.service import fab_removal
+from src.app.service.job_crud import job_number_search_condition
 
 
 
@@ -1302,7 +1303,7 @@ async def get_fabs(
         if type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search
         elif type == "job_number":
-            search_filter = BusinessJob.job_number == search
+            search_filter = job_number_search_condition(search)
         elif type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search}%")
         elif type == "account_name":
@@ -1679,7 +1680,7 @@ async def get_fabs_for_cnc_widget(
         if search_type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search_value
         elif search_type == "job_number":
-            search_filter = sa.cast(BusinessJob.job_number, sa.String) == search_value
+            search_filter = job_number_search_condition(search_value)
         elif search_type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search_value}%")
         elif search_type == "account_name":
@@ -2053,7 +2054,7 @@ async def get_fabs_with_shop_est_completion(
         if search_type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search_value
         elif search_type == "job_number":
-            search_filter = sa.cast(BusinessJob.job_number, sa.String) == search_value
+            search_filter = job_number_search_condition(search_value)
         elif search_type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search_value}%")
         elif search_type == "account_name":
@@ -3383,7 +3384,7 @@ async def get_pending_final_programming_fabs(
         if type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search
         elif type == "job_number":
-            search_filter = BusinessJob.job_number == search
+            search_filter = job_number_search_condition(search)
         elif type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search}%")
         elif type == "account_name":
@@ -6156,7 +6157,7 @@ async def get_resurface_schedule(
         if type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search
         elif type == "job_number":
-            search_filter = BusinessJob.job_number == search
+            search_filter = job_number_search_condition(search)
         elif type == "job_name":
             search_filter = BusinessJob.name.ilike(f"%{search}%")
         elif type == "account_name":
@@ -6335,7 +6336,7 @@ async def get_fabs_cost_of_stone_queue(
         if type == "fab_id":
             search_filter = sa.cast(Fab.id, sa.String) == search
         elif type == "job_number":
-            search_filter = sa.cast(BusinessJob.job_number, sa.String) == search
+            search_filter = job_number_search_condition(search)
         elif type == "fab_info":
             search_filter = Fab.input_area.ilike(f"%{search}%")
         elif type == "account_name":
