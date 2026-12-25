@@ -15,6 +15,7 @@ from src.app.routers import shop_planning
 from src.app.routers import hcp_payroll
 from src.app.routers import notifications
 from src.app.routers import completed_work_report
+from src.app.routers import fab_time_reports
 from src.app.routers import performance_data
 from fastapi.staticfiles import StaticFiles
 from src.app.routers.auth import auth_router
@@ -336,6 +337,7 @@ app.include_router(performance_data.router, prefix="/api/v1", tags=["Performance
 app.include_router(hcp_payroll.router, prefix="/api/v1")
 app.include_router(notifications.router, prefix="/api/v1")
 app.include_router(completed_work_report.router, prefix="/api/v1")
+app.include_router(fab_time_reports.router, prefix="/api/v1")
 
 # Register public routes WITHOUT authentication
 app.include_router(
