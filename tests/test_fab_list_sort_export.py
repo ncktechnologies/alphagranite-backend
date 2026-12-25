@@ -451,3 +451,46 @@ def test_install_scheduled_columns_read_as_the_widget_shows_them():
         {"id": 1, "percentage_completion": 100.0, "gp": 0},
     )
     assert blank == ["-", "", "100%", "-", "-", "-", "-", "-", "-"]
+
+
+# ---------- Cut List ----------
+
+def test_cut_list_columns_read_as_the_table_shows_them():
+    row = {**FAB, "final_programming_completed_date": "2026-01-07T10:00:00", "cutlist_complete": True,
+           "wj_linft": 1234.5, "wj_miter_lnft": None, "edging_linft": 12, "cnc_linft": 0.125, "miter_linft": 3.0,
+           "saw_cut_lnft": 7.25, "saw_miter_lnft": 0, "cost_of_stone": 2100, "gp": 410.256,
+           "fab_notes": [{"stage": "cut_list", "note": "Cut the island first", "created_by_name": "Pat Shop"},
+                         {"stage": "cut_list", "note": "Older"}]}
+    cells, skipped = _cells(
+        "cut_list",
+        "on_hold,fab_type,fab_id,job_name,job_no,fab_info,fp_completed,shop_ready,no_of_pcs,total_sq_ft,wl_ln_ft,"
+        "wj_miter_lnft,edging_ln_ft,cnc_ln_ft,milter_ln_ft,saw_cut_lnft,saw_miter_lnft,cost_of_stone,revenue,gp,"
+        "sales_person,fab_notes",
+        row,
+    )
+    assert skipped == []
+    assert cells == [
+        "Active", "STANDARD", "15961", "Smith Kitchen", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased",
+        "Jan 07, 2026", "Yes", "3", "42.00", "1,234.50", "0.00", "12.00", "0.13", "3.00", "7.25", "0.00",
+        "$2,100.00", "$1,250.50", "$410.26", "Anna Sales", "Cut the island first (by Pat Shop)",
+    ]
+
+
+def test_cut_list_blanks_read_as_the_table_shows_them():
+    cells, _ = _cells(
+        "cut_list", "fp_completed,shop_ready,no_of_pcs,total_sq_ft,cost_of_stone,revenue,gp,sales_person,fab_notes,fab_info",
+        {"id": 1, "gp": 0, "job_details": {"account_id": 44, "name": "Lake House"},
+         "fab_notes": [{"stage": "cut_list", "note": "Check seams"}]},
+    )
+    assert cells == ["Not Completed", "-", "0", "0.00", "$0.00", "$0.00", "", "N/A", "Check seams (by Unknown)",
+                     "44 - Lake House"]
+    assert export._dollars(1234.5678) == "$1,234.568" and export._dollars(1234.5) == "$1,234.50"
+
+
+def test_cut_list_measurements_sort_with_a_missing_value_as_zero():
+    assert "ORDER BY coalesce(fabs.wj_linft, %(coalesce_1)s) DESC NULLS LAST, fabs.id DESC" in _paged("wj_linft", "desc")
+    # gross profit sorts on what the list shows: revenue less cost of stone, or the stored value
+    gp_sql = _paged("gp", "asc")
+    assert "ORDER BY CASE WHEN (fabs.revenue IS NULL AND fabs.cost_of_stone IS NULL) THEN fabs.gp ELSE coalesce(fabs.revenue" in gp_sql
+    assert "ASC NULLS LAST, fabs.id ASC" in gp_sql
