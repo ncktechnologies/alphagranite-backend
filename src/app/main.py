@@ -65,6 +65,7 @@ from src.app.routers import cnc
 from src.app.routers import mcp
 from src.app.routers import reports
 from src.app.routers import audit_trails
+from src.app.routers import preferences
 from src.app.service.monthly_end_of_month_status_report import start_monthly_status_report_scheduler
 from src.app.service.monthly_end_of_month_status_report import stop_monthly_status_report_scheduler
 from src.app.service.hcp_payroll_ingestion import start_hcp_payroll_scheduler
@@ -318,6 +319,7 @@ app.include_router(cnc.router, prefix="/api/v1", tags=["CNC Drafting"])
 app.include_router(reports.router, prefix="/api/v1", tags=["Reports"])
 app.include_router(mcp.router, prefix="/api/v1", tags=["MCP"])
 app.include_router(audit_trails.router, prefix="/api/v1", tags=["Audit Trails"])
+app.include_router(preferences.router, prefix="/api/v1")
 
 
 
