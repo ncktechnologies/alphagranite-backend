@@ -26,6 +26,7 @@ from src.app.interface.business_schemas import (
 )
 from src.app.service import job_crud
 from src.app.service.file import FileService
+from src.app.service.pdf_clean_copy import pdf_to_serve
 from src.app.utils.config import get_settings
 from src.app.utils.helpers import call_service
 from src.app.utils.permissions import PermissionChecker
@@ -542,6 +543,7 @@ async def download_job_media(
 async def view_job_media(
     job_id: int,
     file_id: int,
+    original: bool = Query(False, description="true = the stored file exactly as uploaded (PDFs are otherwise served with stacked image strips merged)"),
     db: AsyncSession = Depends(get_db)
 ):
     """Stream a media file for viewing in browser"""
@@ -584,10 +586,11 @@ async def view_job_media(
     
     logger.info(f"Media type: {media_type}")
     
+    serve_path, extra_headers = await pdf_to_serve(absolute_path, media_type, original)
     return FileResponse(
-        path=absolute_path,
+        path=serve_path,
         media_type=media_type,
-        headers={"Content-Disposition": f'inline; filename="{file.name}"'}
+        headers={"Content-Disposition": f'inline; filename="{file.name}"', **extra_headers}
     )
 
 
