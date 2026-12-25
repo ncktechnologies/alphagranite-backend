@@ -282,6 +282,31 @@ def test_hold_periods_come_from_the_hold_toggle_audit_trail():
     assert periods == {7: [(at(3, 9), at(5, 9)), (at(9, 9), None)]}
 
 
+def hold_event(fab_id, moment, operation):
+    """A hold event as service/fab_hold.py records it (no request query)."""
+    return (f"/fabs/{fab_id}/hold", moment, {"status_id": 0}, operation, fab_id)
+
+
+def test_recorded_hold_events_count_too_including_holds_set_from_the_fab_form():
+    periods = parse_hold_events([
+        hold_event(7, datetime(2026, 11, 3, 9), "fab_hold"),
+        hold_event(7, datetime(2026, 11, 5, 9), "fab_release"),
+        hold_event(8, datetime(2026, 11, 6, 9), "fab_release"),  # never put on hold here: ignored
+        (None, datetime(2026, 11, 9, 9), None, "fab_hold", 7),   # set from the FAB form: no request path
+    ])
+    assert periods == {7: [(at(3, 9), at(5, 9)), (at(9, 9), None)]}
+
+
+def test_the_hold_switch_leaves_a_request_row_and_an_event_and_counts_once():
+    periods = parse_hold_events([
+        hold_event(7, datetime(2026, 11, 3, 9, 0, 0), "fab_hold"),
+        hold_row(7, datetime(2026, 11, 3, 9, 0, 1), "true") + ("UPDATE", 7),
+        hold_event(7, datetime(2026, 11, 5, 9, 0, 0), "fab_release"),
+        hold_row(7, datetime(2026, 11, 5, 9, 0, 1), "false") + ("UPDATE", 7),
+    ])
+    assert periods == {7: [(at(3, 9), at(5, 9))]}
+
+
 def test_an_open_hold_runs_up_to_now():
     facts = fixture_facts(current_stage="sales_ct", sct_date=None, final_programming_completed_date=None,
                           cnc_date=None, shop_date_schedule=None, cut_end_date=None, shop_est_completion_date=None,
