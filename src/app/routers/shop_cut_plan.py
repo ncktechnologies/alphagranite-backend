@@ -33,6 +33,8 @@ from src.app.database.shop_cut_plan_timer_event import ShopCutPlanTimerEvent
 from src.app.database.role import Role
 from src.app.database.user_role import UserRole
 
+from src.app.service import audit
+
 router = APIRouter(
     prefix="/shop",
     tags=["Shop Cut Planning"]
@@ -104,6 +106,7 @@ async def create_shop_plans(
                     )
 
         created_plans = []
+        changes = audit.ChangeLog(db, current_user, fab_id=plan_data.fab_id)
 
         for stage in plan_data.stages:
             ws_result = await db.execute(
@@ -199,6 +202,10 @@ async def create_shop_plans(
                 )
                 db.add(plan)
                 created_plans.append(plan)
+                changes.created(
+                    plan, "shop_plan_create",
+                    f"Shop plan added for FAB {plan_data.fab_id}: {derived_stage_name} at {workstation.name}",
+                )
 
         shop_note = ShopNotes(
             fab_id=plan_data.fab_id,
@@ -208,6 +215,7 @@ async def create_shop_plans(
         )
         db.add(shop_note)
 
+        await changes.save()
         await db.commit()
         for plan in created_plans:
             await db.refresh(plan)
@@ -510,6 +518,9 @@ async def update_shop_plan(
             )
 
         stage = update_data.stage
+        changes = audit.ChangeLog(db, current_user, fab_id=plan.fab_id).watch(
+            plan, "shop_plan_update", f"Shop plan changed for FAB {plan.fab_id}"
+        )
 
         ws_result = await db.execute(
             select(WorkStation).where(WorkStation.id == stage.workstation_id)
@@ -593,6 +604,7 @@ async def update_shop_plan(
         )
         db.add(shop_note)
 
+        await changes.save()
         await db.commit()
         await db.refresh(plan)
 
@@ -665,7 +677,11 @@ async def delete_shop_plan(
             )
         
         fab_id = plan.fab_id
+        changes = audit.ChangeLog(db, current_user, fab_id=fab_id).deleted(
+            plan, "shop_plan_delete", f"Shop plan removed from FAB {fab_id}"
+        )
         await db.delete(plan)
+        await changes.save()
         await db.commit()
         
         return {
@@ -709,11 +725,15 @@ async def unschedule_shop_plan(
                 detail=f"Shop plan with ID {plan_id} not found"
             )
 
+        changes = audit.ChangeLog(db, current_user, fab_id=plan.fab_id).watch(
+            plan, "shop_plan_unschedule", f"Shop plan taken off the schedule for FAB {plan.fab_id}"
+        )
         plan.scheduled_start_date = None
         plan.scheduled_end_date = None
         plan.updated_at = app_now()
         plan.updated_by = current_user.id
 
+        await changes.save()
         await db.commit()
         await db.refresh(plan)
 
@@ -775,11 +795,15 @@ async def reschedule_shop_plan(
             estimated_hours=plan.estimated_hours,
             scheduled_end=scheduled_end,
         )
+        changes = audit.ChangeLog(db, current_user, fab_id=plan.fab_id).watch(
+            plan, "shop_plan_reschedule", f"Shop plan rescheduled for FAB {plan.fab_id}"
+        )
         plan.scheduled_start_date = scheduled_start
         plan.scheduled_end_date = scheduled_end
         plan.updated_at = app_now()
         plan.updated_by = current_user.id
 
+        await changes.save()
         await db.commit()
         await db.refresh(plan)
 

@@ -1197,6 +1197,9 @@ async def create_fab(
     if is_ag_redo(fab.fab_type):
         apply_ag_redo_revenue(fab)
     db.add(fab)
+    await audit.ChangeLog(db, current_user).created(
+        fab, "fab_create", f"FAB created on job {job.job_number} in {audit.stage_label(current_stage)}"
+    ).save()
     await db.commit()
     await db.refresh(fab)
     
@@ -2676,6 +2679,7 @@ async def update_fab(
     
     if not fab:
         raise HTTPException(status_code=404, detail="Fab not found")
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     
     # Validate foreign key relationships if being updated
     if fab_data.sales_person_id:
@@ -2770,6 +2774,9 @@ async def update_fab(
 
     if "shop_est_completion_date" in update_data:
         _record_shop_est_completion_change(db, fab, previous_est_completion_date, current_user.id)
+        if fab.shop_est_completion_date is None:
+            # Clearing the date has its own audit entry (above); don't log it twice.
+            changes.forget(fab, "shop_est_completion_date", "shop_est_completion_cleared_at")
 
     # AG redo revenue follows its cost per sq ft and redo sq ft (stored negative).
     if is_ag_redo(fab.fab_type) and {"cost_per_sqft", "redo_total_sqft", "total_sqft", "fab_type"} & update_data.keys():
@@ -2798,6 +2805,12 @@ async def update_fab(
         )
         db.add(fab_note)
     
+    if "status_id" in update_data and await fab_hold.record_hold_change(
+        db, fab, current_user, changes.before(fab).get("status_id"), await fab_hold.hold_status_value(db),
+        request_path=f"/fabs/{fab_id}",
+    ):
+        changes.forget(fab, "status_id")  # the hold/release entry covers it
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
 
@@ -2827,6 +2840,7 @@ def _record_shop_est_completion_change(db: AsyncSession, fab: Fab, previous, use
         changed_fields=["shop_est_completion_date"],
         old_values={"shop_est_completion_date": previous_value},
         new_values={"shop_est_completion_date": None},
+        fab_id=fab.id,
         created_at=now,
     ))
 
@@ -3948,6 +3962,7 @@ async def update_fab_stage(
     fab = result.scalar_one_or_none()
     if not fab:
         return error_response("Fab not found", 404)
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     
     await assert_no_running_timers_for_stage_move(db, fab, stage_data.current_stage)
     fab.current_stage = stage_data.current_stage
@@ -3960,6 +3975,7 @@ async def update_fab_stage(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     
@@ -6458,6 +6474,9 @@ async def update_fab_cost_of_stone(
     except (TypeError, ValueError):
         return error_response("Invalid cost_of_stone value", 400)
 
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "fab_cost_of_stone", f"Cost of stone entered for FAB {fab.id}"
+    )
     fab.cost_of_stone = cost_value
 
     try:
@@ -6469,6 +6488,7 @@ async def update_fab_cost_of_stone(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
 

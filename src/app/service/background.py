@@ -171,6 +171,9 @@ async def save_audit_event(
     browser: Optional[str] = None,
     activity_table_name: Optional[str] = None,
     auto_commit: bool = True,
+    department: Optional[str] = None,
+    role: Optional[str] = None,
+    fab_id: Optional[int] = None,
 ):
     """Write a standardized audit event.
 
@@ -199,6 +202,9 @@ async def save_audit_event(
             device_id=device_id,
             ip_address=ip_address,
             browser=browser,
+            department=department,
+            role=role,
+            fab_id=fab_id,
         )
         session.add(audit)
         if auto_commit:
