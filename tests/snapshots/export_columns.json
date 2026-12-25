@@ -414,6 +414,7 @@
     "description",
     "due_date",
     "invoiced_at",
+    "invoiced_status",
     "job_number",
     "name",
     "need_to_invoice",
