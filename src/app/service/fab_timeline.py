@@ -95,7 +95,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time
 from typing import Iterable, Optional, Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.database.account import Account
@@ -139,6 +139,8 @@ CUT_PLAN_NAMES = ("cut - saw", "cut", "cut - wj", "wj")
 # PATCH /fabs/{id}/hold uses).
 _HOLD_STATUS_SLUGS = ("on_hold", "on-hold", "onhold", "hold")
 _HOLD_PATH = re.compile(r"/fabs/(\d+)/hold/?$")
+# Hold events recorded by service/fab_hold.py: (put on hold, released).
+_HOLD_EVENT_OPERATIONS = ("fab_hold", "fab_release")
 _FAB_ID_BATCH = 5000
 
 
@@ -630,25 +632,41 @@ class TimelineFilters:
 
 
 def parse_hold_events(rows: Iterable[tuple]) -> dict[int, list[tuple[datetime, Optional[datetime]]]]:
-    """Hold periods per FAB from audit rows ``(request_path, created_at, new_values)`` in time order.
+    """Hold periods per FAB from audit rows in time order.
 
-    An "on" while already on hold and an "off" while not on hold are ignored.
+    A row is ``(request_path, created_at, new_values)`` for the hold switch's request log,
+    optionally followed by ``(operation, fab_id)`` for a recorded hold event
+    (``fab_hold`` / ``fab_release``). The switch now leaves both kinds of row; an "on"
+    while already on hold and an "off" while not on hold are ignored, so it counts once.
     """
     periods: dict[int, list[tuple[datetime, Optional[datetime]]]] = {}
     open_since: dict[int, datetime] = {}
-    for request_path, created_at, new_values in rows:
-        match = _HOLD_PATH.search(request_path or "")
-        if not match or created_at is None:
+    for row in rows:
+        request_path, created_at, new_values = row[0], row[1], row[2]
+        operation = row[3] if len(row) > 3 else None
+        event_fab_id = row[4] if len(row) > 4 else None
+        if created_at is None:
             continue
-        query = (new_values or {}).get("query") if isinstance(new_values, dict) else None
-        raw = str((query or {}).get("on_hold", "")).strip().lower()
-        if raw in {"true", "1", "on", "yes", "t", "y"}:
-            on_hold = True
-        elif raw in {"false", "0", "off", "no", "f", "n"}:
-            on_hold = False
+        if operation in _HOLD_EVENT_OPERATIONS:
+            # A hold event written by service/fab_hold.py (the switch, or the FAB form).
+            if event_fab_id is None:
+                continue
+            fab_id = int(event_fab_id)
+            on_hold = operation == _HOLD_EVENT_OPERATIONS[0]
         else:
-            continue
-        fab_id = int(match.group(1))
+            # The request log of the hold switch (all there is for holds before hold events).
+            match = _HOLD_PATH.search(request_path or "")
+            if not match:
+                continue
+            query = (new_values or {}).get("query") if isinstance(new_values, dict) else None
+            raw = str((query or {}).get("on_hold", "")).strip().lower()
+            if raw in {"true", "1", "on", "yes", "t", "y"}:
+                on_hold = True
+            elif raw in {"false", "0", "off", "no", "f", "n"}:
+                on_hold = False
+            else:
+                continue
+            fab_id = int(match.group(1))
         at = _aware(created_at)
         if on_hold:
             open_since.setdefault(fab_id, at)
@@ -888,13 +906,34 @@ async def load_fab_facts(db: AsyncSession, filters: TimelineFilters) -> list[Fab
             add_work(fab_id, "cut" if _is_cut_plan(plan_name) else "fabrication", seconds)
 
         hold_rows = await db.execute(
-            select(AuditTrail.request_path, AuditTrail.created_at, AuditTrail.new_values)
+            select(
+                AuditTrail.request_path,
+                AuditTrail.created_at,
+                AuditTrail.new_values,
+                AuditTrail.operation,
+                func.coalesce(AuditTrail.fab_id, AuditTrail.record_id),
+            )
             .where(
-                AuditTrail.request_method == "PATCH",
-                AuditTrail.record_id.in_(fab_ids),
-                AuditTrail.request_path.like("%/hold%"),
-                AuditTrail.response_status_code >= 200,
-                AuditTrail.response_status_code < 300,
+                or_(
+                    and_(
+                        AuditTrail.request_method == "PATCH",
+                        AuditTrail.record_id.in_(fab_ids),
+                        AuditTrail.request_path.like("%/hold%"),
+                        AuditTrail.response_status_code >= 200,
+                        AuditTrail.response_status_code < 300,
+                    ),
+                    and_(
+                        AuditTrail.operation.in_(_HOLD_EVENT_OPERATIONS),
+                        or_(
+                            AuditTrail.fab_id.in_(fab_ids),
+                            and_(
+                                AuditTrail.fab_id.is_(None),
+                                AuditTrail.activity_table_name == Fab.__tablename__,
+                                AuditTrail.record_id.in_(fab_ids),
+                            ),
+                        ),
+                    ),
+                )
             )
             .order_by(AuditTrail.created_at, AuditTrail.id)
         )
