@@ -358,3 +358,18 @@ def test_none_of_the_original_bytes_are_touched():
     copy = bytes(original)
     merge_strip_images(original)
     assert original == copy
+
+
+def test_damaged_copies_of_a_strip_pdf_never_raise():
+    import random
+
+    original = strip_pdf()
+    rng = random.Random(2101)
+    for _ in range(60):
+        damaged = bytearray(original)
+        for _ in range(rng.randrange(1, 30)):
+            damaged[rng.randrange(len(damaged))] = rng.randrange(256)
+        if rng.random() < 0.3:
+            del damaged[rng.randrange(len(damaged)):]
+        result = merge_strip_images(bytes(damaged))
+        assert result is None or len(PdfReader(io.BytesIO(result)).pages) == 1
