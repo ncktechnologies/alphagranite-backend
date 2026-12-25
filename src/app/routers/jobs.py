@@ -33,9 +33,7 @@ from src.app.utils.helpers import call_service
 from src.app.utils.permissions import PermissionChecker
 from src.app.database.job_note import JobNote
 from src.app.database.status import Status
-from src.app.service.job_list_export import (
-    JOB_EXPORT_DEFAULT_COLUMNS, JOB_EXPORT_FILENAME, job_export_columns,
-)
+from src.app.service.job_list_export import job_export_columns, job_export_list
 from src.app.utils.csv_export import (
     EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
     resolve_export_columns, stream_csv,
@@ -172,6 +170,7 @@ async def get_jobs(
     columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
     headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     status_labels: Optional[str] = Query(None, description="With format=csv: JSON object naming each status id as the table shows it, e.g. {\"1\": \"Active\"}"),
+    export_list: Optional[str] = Query(None, alias="list", description="With format=csv: the table that is exporting, which names the file: jobs (default), need_to_invoice, invoiced"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(PermissionChecker("jobs", "read"))
 ):
@@ -190,7 +189,7 @@ async def get_jobs(
     export = export_mode(export_format, scope)
     if export:
         return await _export_jobs(
-            db, export, skip, limit, filters, sort_by, sort_dir, columns, headers, status_labels,
+            db, export, skip, limit, filters, sort_by, sort_dir, columns, headers, status_labels, export_list,
         )
 
     jobs, total = await job_crud.get_jobs(db, skip, limit, **filters, sort_by=sort_by, sort_dir=sort_dir)
@@ -265,11 +264,16 @@ async def _export_jobs(
     db: AsyncSession, export: str, skip: int, limit: int, filters: dict,
     sort_by: Optional[str], sort_dir: Optional[str],
     columns: Optional[str], headers: Optional[str], status_labels: Optional[str],
+    export_list: Optional[str] = None,
 ):
     """The jobs list as a CSV file: the requested page, or every job matching the filters."""
+    try:
+        filename, default_columns = job_export_list(export_list)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
     labels = _status_labels_from(status_labels)
     catalogue = job_export_columns(labels)
-    export_columns, skipped = resolve_export_columns(catalogue, JOB_EXPORT_DEFAULT_COLUMNS, columns, headers)
+    export_columns, skipped = resolve_export_columns(catalogue, default_columns, columns, headers)
     # Refuse an unknown sort before running anything.
     job_crud._job_list_order_by(sort_by, sort_dir, filters.get("is_invoiced"))
 
@@ -285,7 +289,7 @@ async def _export_jobs(
         async def one_page():
             yield jobs
 
-        return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, one_page()), skipped, row_count=len(jobs))
+        return csv_response(filename, stream_csv(export_columns, one_page()), skipped, row_count=len(jobs))
 
     job_ids = await job_crud.get_job_ids(db, **filters, sort_by=sort_by, sort_dir=sort_dir)
     ensure_within_export_limit(len(job_ids))
@@ -301,7 +305,7 @@ async def _export_jobs(
         finally:
             await db.close()
 
-    return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, batches()), skipped, row_count=len(job_ids))
+    return csv_response(filename, stream_csv(export_columns, batches()), skipped, row_count=len(job_ids))
 
 
 @router.get("/jobs/sales-persons", response_model=SuccessResponse[List[dict]])
