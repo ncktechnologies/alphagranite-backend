@@ -16,11 +16,13 @@ from src.app.database.user import User
 from src.app.interface.business_schemas import JobCreate, JobUpdate
 from src.app.utils.helpers import app_now
 from src.app.service.background import save_audit_event
+from src.app.service import audit
 
 async def create_job(
     db: AsyncSession,
     job_data: JobCreate,
-    user_id: int
+    user_id: int,
+    actor: Optional["audit.Actor"] = None,
 ) -> dict:
     """
     Create a new job.
@@ -91,6 +93,8 @@ async def create_job(
         },
         activity_table_name="business_jobs",
         auto_commit=False,
+        department=actor.department if actor else None,
+        role=actor.role if actor else None,
     )
 
     await db.commit()
@@ -494,7 +498,8 @@ async def update_job(
     db: AsyncSession,
     job_id: int,
     job_data: JobUpdate,
-    user_id: int
+    user_id: int,
+    actor: Optional["audit.Actor"] = None,
 ) -> dict:
     """
     Update an existing job.
@@ -543,19 +548,26 @@ async def update_job(
     job.updated_at = app_now()
     job.updated_by = user_id
 
-    await save_audit_event(
-        db=db,
-        operation="UPDATE",
-        resource_type="job",
-        user_id=user_id,
-        message=f"Updated job {job.name} (ID: {job.id})",
-        record_id=job.id,
-        changed_fields=list(update_data.keys()),
-        old_values=old_values,
-        new_values={field: getattr(job, field) for field in update_data.keys()},
-        activity_table_name="business_jobs",
-        auto_commit=False,
+    # Only the fields that really changed are logged, with their before and after values.
+    changed_fields, old_values, new_values = audit.diff(
+        old_values, {field: getattr(job, field) for field in update_data.keys()}
     )
+    if changed_fields:
+        await save_audit_event(
+            db=db,
+            operation="UPDATE",
+            resource_type="job",
+            user_id=user_id,
+            message=f"Updated job {job.name} (ID: {job.id})",
+            record_id=job.id,
+            changed_fields=changed_fields,
+            old_values=old_values,
+            new_values=new_values,
+            activity_table_name="business_jobs",
+            auto_commit=False,
+            department=actor.department if actor else None,
+            role=actor.role if actor else None,
+        )
     
     await db.commit()
     await db.refresh(job)
@@ -608,7 +620,8 @@ async def update_job(
 async def delete_job(
     db: AsyncSession,
     job_id: int,
-    user_id: int
+    user_id: int,
+    actor: Optional["audit.Actor"] = None,
 ) -> None:
     """
     Delete a job (soft delete by setting status to deleted).
@@ -649,6 +662,8 @@ async def delete_job(
         new_values={"status_id": job.status_id},
         activity_table_name="business_jobs",
         auto_commit=False,
+        department=actor.department if actor else None,
+        role=actor.role if actor else None,
     )
     
     await db.commit()
@@ -738,11 +753,39 @@ async def check_job_number_exists(
     
     return existing_job is not None
 
+async def _audit_job_invoice_change(
+    db: AsyncSession, job: BusinessJob, before: dict, user_id: int, operation: str, message: str,
+    actor: Optional["audit.Actor"],
+) -> None:
+    changed_fields, old_values, new_values = audit.diff(before, audit.snapshot(job, before.keys()))
+    if not changed_fields:
+        return
+    await save_audit_event(
+        db=db,
+        operation=operation,
+        resource_type="job",
+        user_id=user_id,
+        message=message,
+        record_id=job.id,
+        changed_fields=changed_fields,
+        old_values=old_values,
+        new_values=new_values,
+        activity_table_name="business_jobs",
+        auto_commit=False,
+        department=actor.department if actor else None,
+        role=actor.role if actor else None,
+    )
+
+
+_INVOICE_FIELDS = ("need_to_invoice", "invoice_note", "invoiced_at")
+
+
 async def toggle_job_invoice_flag(
     db: AsyncSession,
     job_id: int,
     user_id: int,
-    note: Optional[str] = None
+    note: Optional[str] = None,
+    actor: Optional["audit.Actor"] = None,
 ):
     """Toggle need_to_invoice flag and optionally update invoice note"""
     result = await db.execute(select(BusinessJob).where(BusinessJob.id == job_id))
@@ -751,6 +794,7 @@ async def toggle_job_invoice_flag(
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     
+    before = audit.snapshot(job, _INVOICE_FIELDS)
     # Toggle the flag
     job.need_to_invoice = not job.need_to_invoice
     job.updated_at = app_now()
@@ -760,6 +804,10 @@ async def toggle_job_invoice_flag(
     if note:
         job.invoice_note = note
     
+    await _audit_job_invoice_change(
+        db, job, before, user_id, "job_invoice_flag",
+        f"Job {job.job_number} {'added to' if job.need_to_invoice else 'removed from'} Need To Invoice", actor,
+    )
     await db.commit()
     await db.refresh(job)
     
@@ -774,18 +822,23 @@ async def mark_job_invoiced(
     db: AsyncSession,
     job_id: int,
     user_id: int,
-    invoiced_at: Optional[datetime] = None
+    invoiced_at: Optional[datetime] = None,
+    actor: Optional["audit.Actor"] = None,
 ):
     result = await db.execute(select(BusinessJob).where(BusinessJob.id == job_id))
     job = result.scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     
+    before = audit.snapshot(job, _INVOICE_FIELDS)
     job.need_to_invoice = False
     job.invoiced_at = invoiced_at or app_now()
     job.updated_at = app_now()
     job.updated_by = user_id
 
+    await _audit_job_invoice_change(
+        db, job, before, user_id, "job_mark_invoiced", f"Job {job.job_number} marked as invoiced", actor
+    )
     await db.commit()
     await db.refresh(job)
 

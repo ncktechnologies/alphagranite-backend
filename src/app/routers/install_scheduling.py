@@ -5,6 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -100,6 +101,7 @@ async def create_install_scheduling(
     )
     if existing.scalar_one_or_none():
         raise error_response("Install Scheduling already exists for this fab", 400)
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab)
     
     # Create install scheduling
     install_scheduling = InstallScheduling(
@@ -122,6 +124,8 @@ async def create_install_scheduling(
     fab.updated_by = current_user.id
     
     db.add(install_scheduling)
+    changes.created(install_scheduling, "install_schedule", f"Install scheduled for FAB {fab.id}")
+    await changes.save()
     await db.commit()
     await db.refresh(install_scheduling)
     
@@ -177,6 +181,9 @@ async def update_install_scheduling(
     update_dict = update_data.model_dump(exclude_unset=True)
     fab_result = await db.execute(select(Fab).where(Fab.id == install_scheduling.fab_id))
     fab = fab_result.scalar_one_or_none()
+    changes = audit.ChangeLog(db, current_user, fab_id=install_scheduling.fab_id).watch(fab).watch(
+        install_scheduling, "install_schedule_update", f"Install schedule changed for FAB {install_scheduling.fab_id}"
+    )
 
     if update_dict.get("is_completed") is True:
         await _validate_shop_completion_for_install(db, fab)
@@ -196,6 +203,7 @@ async def update_install_scheduling(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(install_scheduling)
     
@@ -298,6 +306,9 @@ async def unmark_install_scheduling(
     if not install_scheduling.is_completed:
         raise error_response("Install Scheduling is not marked as completed", 400)
 
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(
+        install_scheduling, "install_schedule_unmark", f"Install scheduling unmarked for FAB {fab_id}"
+    )
     install_scheduling.is_completed = False
     install_scheduling.updated_at = app_now()
     install_scheduling.updated_by = current_user.id
@@ -308,6 +319,7 @@ async def unmark_install_scheduling(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(install_scheduling)
 
@@ -345,12 +357,16 @@ async def unmark_install_completion(
     if not install_completion.is_completed:
         raise error_response("Install Completion is not marked as completed", 400)
 
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(
+        install_completion, "install_completion_unmark", f"Install completion unmarked for FAB {fab_id}"
+    )
     install_completion.is_completed = False
     install_completion.updated_at = app_now()
     install_completion.updated_by = current_user.id
 
     # Revert the FAB stage back to install_completion
     fab = (await db.execute(select(Fab).where(Fab.id == fab_id))).scalar_one_or_none()
+    changes.watch(fab)
     if fab:
         await assert_no_running_timers_for_stage_move(db, fab, "install_completion")
         fab.current_stage = "install_completion"
@@ -358,6 +374,7 @@ async def unmark_install_completion(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(install_completion)
 

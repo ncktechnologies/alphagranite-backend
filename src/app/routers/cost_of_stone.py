@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -42,6 +43,7 @@ async def create_cost_of_stone(
     )
     if existing.scalar_one_or_none():
         raise error_response("Cost of Stone already exists for this fab", 400)
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab)
     
     # Create cost of stone
     cost_of_stone = CostOfStone(
@@ -62,6 +64,8 @@ async def create_cost_of_stone(
     fab.updated_by = current_user.id
     
     db.add(cost_of_stone)
+    changes.created(cost_of_stone, "cost_of_stone_create", f"Cost of stone entered for FAB {fab.id}")
+    await changes.save()
     await db.commit()
     await db.refresh(cost_of_stone)
     
@@ -100,6 +104,9 @@ async def update_cost_of_stone(
     
     if not cost_of_stone:
         raise error_response("Cost of Stone not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=cost_of_stone.fab_id).watch(
+        cost_of_stone, "cost_of_stone_update", f"Cost of stone changed for FAB {cost_of_stone.fab_id}"
+    )
     
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
@@ -109,6 +116,7 @@ async def update_cost_of_stone(
     cost_of_stone.updated_at = app_now()
     cost_of_stone.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(cost_of_stone)
     

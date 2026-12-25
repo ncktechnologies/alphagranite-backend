@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -56,6 +57,7 @@ async def create_install_completion(
 
     now = app_now()
     resolved_install_date = install_data.install_date or install_data.completion_date or now
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab)
 
     # Create install completion
     install_completion = InstallCompletion(
@@ -79,6 +81,13 @@ async def create_install_completion(
     fab.updated_by = current_user.id
     
     db.add(install_completion)
+    changes.created(
+        install_completion,
+        "install_complete" if install_data.is_completed else "install_completion_create",
+        f"Install marked complete for FAB {fab.id}" if install_data.is_completed
+        else f"Install record created for FAB {fab.id}",
+    )
+    await changes.save()
     await db.commit()
     await db.refresh(install_completion)
     
@@ -129,6 +138,9 @@ async def update_install_completion(
     
     if not install_completion:
         raise error_response("Install Completion not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=install_completion.fab_id).watch(
+        install_completion, "install_completion_update", f"Install record changed for FAB {install_completion.fab_id}"
+    )
     
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
@@ -145,6 +157,7 @@ async def update_install_completion(
     install_completion.updated_at = app_now()
     install_completion.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(install_completion)
     

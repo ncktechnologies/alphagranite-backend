@@ -38,7 +38,7 @@ from src.app.interface.generated_schemas import ShopRevision
 
 from src.app.interface.business_schemas import (
     FabCreate, FabUpdate, FabResponse, FabStageUpdate, ResurfaceSchedulingResponse, InstallSchedulingResponse,
-    FabRemovalRequest,
+    FabRemovalRequest, FabHoldRequest,
 )
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
@@ -55,6 +55,7 @@ from src.app.utils.permissions import PermissionChecker
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
 from src.app.database.audit_trail import AuditTrail
 from src.app.service import fab_removal
+from src.app.service import audit, fab_hold, fab_information
 from src.app.service.job_crud import job_number_search_condition
 
 
@@ -1202,6 +1203,9 @@ async def create_fab(
     if is_ag_redo(fab.fab_type):
         apply_ag_redo_revenue(fab)
     db.add(fab)
+    await audit.ChangeLog(db, current_user).created(
+        fab, "fab_create", f"FAB created on job {job.job_number} in {audit.stage_label(current_stage)}"
+    ).save()
     await db.commit()
     await db.refresh(fab)
     
@@ -2687,6 +2691,8 @@ async def get_fab(
         await fab_removal.latest_removal_info(db, fab_id)
         if fab_dict["status_slug"] in REMOVED_FAB_STATUS_SLUGS else None
     )
+    fab_dict["hold_info"] = await fab_hold.get_hold_info(db, fab_id, fab_dict.get("status_id"))
+    await fab_information.add_display_names(db, fab_dict)
 
     message = "Fab fetched successfully"
     if fab_dict.get("current_stage") == "templating" and fab_dict.get("updated_at") is None:
@@ -2712,6 +2718,7 @@ async def update_fab(
     
     if not fab:
         raise HTTPException(status_code=404, detail="Fab not found")
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     
     # Validate foreign key relationships if being updated
     if fab_data.sales_person_id:
@@ -2806,6 +2813,9 @@ async def update_fab(
 
     if "shop_est_completion_date" in update_data:
         _record_shop_est_completion_change(db, fab, previous_est_completion_date, current_user.id)
+        if fab.shop_est_completion_date is None:
+            # Clearing the date has its own audit entry (above); don't log it twice.
+            changes.forget(fab, "shop_est_completion_date", "shop_est_completion_cleared_at")
 
     # AG redo revenue follows its cost per sq ft and redo sq ft (stored negative).
     if is_ag_redo(fab.fab_type) and {"cost_per_sqft", "redo_total_sqft", "total_sqft", "fab_type"} & update_data.keys():
@@ -2834,6 +2844,12 @@ async def update_fab(
         )
         db.add(fab_note)
     
+    if "status_id" in update_data and await fab_hold.record_hold_change(
+        db, fab, current_user, changes.before(fab).get("status_id"), await fab_hold.hold_status_value(db),
+        request_path=f"/fabs/{fab_id}",
+    ):
+        changes.forget(fab, "status_id")  # the hold/release entry covers it
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
 
@@ -2863,6 +2879,7 @@ def _record_shop_est_completion_change(db: AsyncSession, fab: Fab, previous, use
         changed_fields=["shop_est_completion_date"],
         old_values={"shop_est_completion_date": previous_value},
         new_values={"shop_est_completion_date": None},
+        fab_id=fab.id,
         created_at=now,
     ))
 
@@ -3847,10 +3864,18 @@ async def get_all_stages(
 async def toggle_fab_hold(
     fab_id: int,
     on_hold: bool = Query(..., description="Set fab on hold (true) or release it (false)"),
+    reason: Optional[str] = Query(
+        None, max_length=fab_hold.MAX_REASON_LENGTH, description="Why (optional; or send it in the body)"
+    ),
+    payload: Optional[FabHoldRequest] = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Toggle FAB hold status using valid status.value_id values."""
+    """Toggle FAB hold status using valid status.value_id values.
+
+    Each hold and release is recorded with the user, their department and role,
+    the time and the optional reason (see ``service/fab_hold.py``).
+    """
     logger.info(
         "[FAB HOLD] Request received fab_id=%s on_hold=%s user_id=%s",
         fab_id,
@@ -3924,6 +3949,10 @@ async def toggle_fab_hold(
     previous_status_id = fab.status_id
     fab.status_id = hold_status_id if on_hold else active_status_id
     fab.updated_by = current_user.id
+    await fab_hold.record_hold_change(
+        db, fab, current_user, previous_status_id, hold_status_id,
+        reason=(payload.reason if payload else None) or reason, request_path=f"/fabs/{fab_id}/hold",
+    )
 
     logger.info(
         "[FAB HOLD] Updating fab_id=%s from status_id=%s to status_id=%s",
@@ -3953,7 +3982,8 @@ async def toggle_fab_hold(
     )
     
     return success_response(
-        {"fab_id": fab_id, "on_hold": on_hold, "status_id": fab.status_id},
+        {"fab_id": fab_id, "on_hold": on_hold, "status_id": fab.status_id,
+         "hold_info": await fab_hold.get_hold_info(db, fab_id, fab.status_id)},
         f"FAB {fab_id} {'placed on hold' if on_hold else 'released from hold'}"
     )
 
@@ -3971,6 +4001,7 @@ async def update_fab_stage(
     fab = result.scalar_one_or_none()
     if not fab:
         return error_response("Fab not found", 404)
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     
     await assert_no_running_timers_for_stage_move(db, fab, stage_data.current_stage)
     fab.current_stage = stage_data.current_stage
@@ -3983,6 +4014,7 @@ async def update_fab_stage(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     
@@ -6631,6 +6663,9 @@ async def update_fab_cost_of_stone(
     except (TypeError, ValueError):
         return error_response("Invalid cost_of_stone value", 400)
 
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "fab_cost_of_stone", f"Cost of stone entered for FAB {fab.id}"
+    )
     fab.cost_of_stone = cost_value
 
     try:
@@ -6642,6 +6677,7 @@ async def update_fab_cost_of_stone(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
 

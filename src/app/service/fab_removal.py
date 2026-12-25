@@ -47,6 +47,7 @@ from src.app.interface.generated_schemas import (
     SlabSmithSession,
     SlabSmithSessionNote,
 )
+from src.app.service import audit
 from src.app.utils.helpers import app_now
 
 RemovalAction = Literal["delete", "archive"]
@@ -270,6 +271,7 @@ async def remove_fab(
         cad_sessions_ended=cad_sessions_ended,
         shop_plans_unscheduled=len(unscheduled),
     )
+    actor = await audit.actor_or_unknown(db, user_id)
     db.add(AuditTrail(
         activity_message=f"FAB {fab.id} {'deleted' if action == 'delete' else 'archived'} in stage "
                          f"'{fab.current_stage}': {reason}",
@@ -286,6 +288,9 @@ async def remove_fab(
         }},
         request_path=request_path,
         request_method="POST" if action == "archive" else "DELETE",
+        department=actor.department,
+        role=actor.role,
+        fab_id=fab.id,
         created_at=now,
     ))
     return summary
@@ -349,6 +354,7 @@ async def restore_fab(db: AsyncSession, fab_id: int, user_id: int, request_path:
     fab.status_id = restored_status
     fab.updated_at = now
     fab.updated_by = user_id
+    actor = await audit.actor_or_unknown(db, user_id)
     db.add(AuditTrail(
         activity_message=f"FAB {fab.id} restored from archive to stage '{fab.current_stage}'",
         operation=RESTORE_OPERATION,
@@ -361,6 +367,9 @@ async def restore_fab(db: AsyncSession, fab_id: int, user_id: int, request_path:
         new_values={"status_id": restored_status},
         request_path=request_path,
         request_method="POST",
+        department=actor.department,
+        role=actor.role,
+        fab_id=fab.id,
         created_at=now,
     ))
     return fab
