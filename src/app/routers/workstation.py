@@ -13,6 +13,7 @@ from src.app.middleware.jwt_auth import get_current_user
 from sqlalchemy import func
 from pydantic import BaseModel
 from src.app.interface.generated_schemas import PlanningSection
+from src.app.service.workstation_activity import group_workstations_by_activity
 
 router = APIRouter(
     prefix="/workstation",
@@ -320,6 +321,35 @@ async def get_all_workstations(
         "per_page": limit,
         "data": [_serialize_workstation(ws, operators_by_id, sections_by_id) for ws in workstations]
     }, "Workstations retrieved successfully")
+
+
+@router.get("/by-activity", response_model=SuccessResponse[dict])
+async def get_workstations_by_activity(
+    include_inactive: bool = False,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """Workstations grouped under their shop activity (planning section), in AG's shop activity order.
+
+    Used by the Shop Plan calendar's workstation filter. Workstations with no shop activity come last
+    under "Other"; switched-off workstations are left out unless include_inactive is true.
+    """
+
+    query = select(WorkStation)
+    if not include_inactive:
+        query = query.where(WorkStation.is_active.is_(True))
+    workstations = (await db.execute(query)).scalars().all()
+
+    section_ids = {ws.planning_section_id for ws in workstations if ws.planning_section_id is not None}
+    sections_by_id: dict = {}
+    if section_ids:
+        ps_result = await db.execute(select(PlanningSection).where(PlanningSection.id.in_(section_ids)))
+        sections_by_id = {ps.id: ps for ps in ps_result.scalars().all()}
+
+    return success_response({
+        "total": len(workstations),
+        "groups": group_workstations_by_activity(workstations, sections_by_id),
+    }, "Workstations grouped by shop activity")
 
 
 @router.get("/{ws_id}", response_model=SuccessResponse[dict])
