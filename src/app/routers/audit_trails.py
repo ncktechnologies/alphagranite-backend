@@ -3,6 +3,7 @@ import re
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,10 +14,21 @@ from src.app.database.fab import Fab
 from src.app.database.user import User
 from src.app.interface.response_wrappers import SuccessResponse
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service import audit_log
 from src.app.utils.helpers import error_response, success_response, app_now
 
 
 router = APIRouter(prefix="/audit-trails", tags=["Audit Trails"])
+
+
+async def require_audit_log_access(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """The Audit Log is for super admins and roles with Read on "Audit Log" in Roles & Permissions."""
+    if not await audit_log.can_view_audit_log(db, current_user):
+        raise error_response("Permission denied: you cannot view the audit log", 403)
+    return current_user
 
 
 _FAB_RESOURCE_HINTS = {
@@ -218,39 +230,33 @@ async def list_audit_trails(
     start_date: Optional[datetime] = Query(None, description="Filter trails created at or after this datetime"),
     end_date: Optional[datetime] = Query(None, description="Filter trails created at or before this datetime"),
     search: Optional[str] = Query(None, description="Search text in message/path/table"),
+    department: Optional[str] = Query(None, description="Filter by the department of the person who made the change"),
+    operations: Optional[str] = Query(None, description="Exact operation names, comma separated (fab_hold,fab_release)"),
+    table: Optional[str] = Query(None, description="Filter by the exact table that was changed (fabs, shop_cut_plans, ...)"),
+    record_id: Optional[int] = Query(None, description="Filter by the id of the record that was changed"),
+    entry_type: Optional[str] = Query(None, description="'change' for recorded changes, 'request' for the raw request log; both when omitted"),
+    sort_by: Optional[str] = Query(None, description="created_at (default), user, department, role, operation, table, record_id, message"),
+    sort_dir: Optional[str] = Query(None, description="asc or desc (default)"),
+    format: Optional[str] = Query(None, description="'csv' downloads every row matching the filters, in the chosen order"),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_audit_log_access),
 ) -> Any:
-    filters = []
-
-    if user_id is not None:
-        filters.append(AuditTrail.user_id == user_id)
-
-    if operation:
-        filters.append(AuditTrail.operation.ilike(f"%{operation.strip()}%"))
-
-    if resource_type:
-        filters.append(AuditTrail.resource_type.ilike(f"%{resource_type.strip()}%"))
-
-    if start_date is not None:
-        filters.append(AuditTrail.created_at >= start_date)
-
-    if end_date is not None:
-        filters.append(AuditTrail.created_at <= end_date)
-
-    if search:
-        search_term = f"%{search.strip()}%"
-        filters.append(
-            or_(
-                AuditTrail.activity_message.ilike(search_term),
-                AuditTrail.request_path.ilike(search_term),
-                AuditTrail.activity_table_name.ilike(search_term),
-            )
-        )
+    if format is not None and format.lower() not in ("json", "csv"):
+        raise error_response("format must be json or csv", 400)
+    try:
+        filters = audit_log.build_conditions(audit_log.AuditLogFilters(
+            user_id=user_id, department=department, operation=operation, operations=operations,
+            resource_type=resource_type, table=table, record_id=record_id,
+            start_date=start_date, end_date=end_date, search=search, entry_type=entry_type,
+        ))
+        audit_log.apply_sort(select(AuditTrail.id), sort_by, sort_dir)  # reject an unknown sort before querying
+    except audit_log.AuditLogQueryError as exc:
+        raise error_response(str(exc), 400)
 
     if fab_id is not None:
         filters.append(
             or_(
+                AuditTrail.fab_id == fab_id,
                 AuditTrail.request_path.ilike(f"%/fabs/{fab_id}%"),
                 and_(
                     AuditTrail.record_id == fab_id,
@@ -281,13 +287,24 @@ async def list_audit_trails(
     if filters:
         base_query = base_query.where(and_(*filters))
 
+    sorted_query = audit_log.apply_sort(base_query, sort_by, sort_dir)
+
+    if format is not None and format.lower() == "csv":
+        filename = f"audit-log-{app_now().strftime('%Y%m%d-%H%M')}.csv"
+        return StreamingResponse(
+            audit_log.stream_csv(db, sorted_query),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     count_query = select(func.count()).select_from(base_query.subquery())
     count_result = await db.execute(count_query)
     total = count_result.scalar() or 0
 
     offset = (page - 1) * page_size
-    result = await db.execute(base_query.order_by(AuditTrail.created_at.desc()).offset(offset).limit(page_size))
+    result = await db.execute(sorted_query.offset(offset).limit(page_size))
     audits = result.scalars().all()
+    departments = await audit_log.department_names(db)
 
     actor_ids: set[int] = {audit.user_id for audit in audits if audit.user_id is not None}
     related = {audit.id: _infer_related_ids(audit) for audit in audits}
@@ -325,15 +342,15 @@ async def list_audit_trails(
         if linked_job is None and linked_fab and linked_fab.job_id:
             linked_job = jobs_by_id.get(linked_fab.job_id)
 
-        records.append(
-            _build_audit_item(
-                audit=audit,
-                actor=users_by_id.get(audit.user_id),
-                target_employee=users_by_id.get(ids.get("employee_id")),
-                fab=linked_fab,
-                job=linked_job,
-            )
+        item = _build_audit_item(
+            audit=audit,
+            actor=users_by_id.get(audit.user_id),
+            target_employee=users_by_id.get(ids.get("employee_id")),
+            fab=linked_fab,
+            job=linked_job,
         )
+        item.update(audit_log.extra_fields(audit, users_by_id.get(audit.user_id), departments))
+        records.append(item)
 
     data = {
         "pagination": {
@@ -351,7 +368,13 @@ async def list_audit_trails(
             "start_date": start_date.isoformat() if start_date else None,
             "end_date": end_date.isoformat() if end_date else None,
             "search": search,
+            "department": department,
+            "operations": operations,
+            "table": table,
+            "record_id": record_id,
+            "entry_type": entry_type,
         },
+        "sort": {"sort_by": sort_by or "created_at", "sort_dir": (sort_dir or "desc").lower()},
         "records": records,
         "requested_by": current_user.id,
     }
@@ -359,11 +382,20 @@ async def list_audit_trails(
     return success_response(data, "Audit trails retrieved successfully")
 
 
+@router.get("/options", response_model=SuccessResponse[dict])
+async def get_audit_filter_options(
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(require_audit_log_access),
+) -> Any:
+    """Values for the Audit Log filter dropdowns: actions, areas and departments that appear in the log."""
+    return success_response(await audit_log.filter_options(db), "Audit log filter options retrieved successfully")
+
+
 @router.get("/summary", response_model=SuccessResponse[dict])
 async def get_audit_summary(
     last_hours: int = Query(24, ge=1, le=24 * 30, description="Summarize over the last N hours"),
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_audit_log_access),
 ) -> Any:
     since = app_now() - timedelta(hours=last_hours)
 
@@ -435,13 +467,13 @@ async def get_audit_summary(
 async def get_audit_trail_by_id(
     audit_id: int,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_audit_log_access),
 ) -> Any:
     result = await db.execute(select(AuditTrail).where(AuditTrail.id == audit_id))
     audit = result.scalars().first()
 
     if not audit:
-        return error_response(f"Audit trail {audit_id} not found", status_code=404)
+        raise error_response(f"Audit trail {audit_id} not found", status_code=404)
 
     ids = _infer_related_ids(audit)
 
@@ -475,6 +507,7 @@ async def get_audit_trail_by_id(
         fab=fab,
         job=job,
     )
+    item.update(audit_log.extra_fields(audit, actor, await audit_log.department_names(db)))
     item["requested_by"] = current_user.id
 
     return success_response(item, "Audit trail details retrieved successfully")

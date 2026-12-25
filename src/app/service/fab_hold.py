@@ -137,13 +137,18 @@ async def _latest_hold_event(db: AsyncSession, fab_id: int) -> Optional[AuditTra
     ).scalar_one_or_none()
 
 
+def hold_request_paths(fab_id: int) -> tuple[str, str]:
+    """How the hold switch for *fab_id* appears in the request log."""
+    return f"/api/v1/fabs/{fab_id}/hold", f"/fabs/{fab_id}/hold"
+
+
 async def _latest_logged_hold_request(db: AsyncSession, fab_id: int) -> Optional[AuditTrail]:
     """The last successful call to the hold switch, as logged by the audit middleware."""
     return (
         await db.execute(
             select(AuditTrail)
             .where(
-                AuditTrail.request_path.in_((f"/api/v1/fabs/{fab_id}/hold", f"/fabs/{fab_id}/hold")),
+                AuditTrail.request_path.in_(hold_request_paths(fab_id)),
                 AuditTrail.request_method == "PATCH",
                 AuditTrail.response_status_code == 200,
             )
