@@ -49,7 +49,7 @@ from src.app.utils.permissions import PermissionChecker
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
 from src.app.database.audit_trail import AuditTrail
 from src.app.service import fab_removal
-from src.app.service import audit, fab_hold
+from src.app.service import audit, fab_hold, fab_information
 from src.app.service.job_crud import job_number_search_condition
 
 
@@ -2654,6 +2654,7 @@ async def get_fab(
         if fab_dict["status_slug"] in REMOVED_FAB_STATUS_SLUGS else None
     )
     fab_dict["hold_info"] = await fab_hold.get_hold_info(db, fab_id, fab_dict.get("status_id"))
+    await fab_information.add_display_names(db, fab_dict)
 
     message = "Fab fetched successfully"
     if fab_dict.get("current_stage") == "templating" and fab_dict.get("updated_at") is None:

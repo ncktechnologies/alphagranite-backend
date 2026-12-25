@@ -498,6 +498,11 @@ class FabResponse(BaseModel):
     redo_department: Optional[int] = None
     cost_per_sqft: Optional[float] = None
     redo_requested_by: Optional[int] = None
+    # Names for the ids above and for created_by / updated_by (FAB details only; see service/fab_information.py)
+    redo_department_name: Optional[str] = None
+    redo_requested_by_name: Optional[str] = None
+    created_by_name: Optional[str] = None
+    updated_by_name: Optional[str] = None
 
     plans: List[FabPlanResponse] = []
     resurface_scheduling: Optional['ResurfaceSchedulingResponse'] = None
