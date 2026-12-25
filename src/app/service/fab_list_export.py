@@ -323,6 +323,14 @@ FAB_EXPORT_LISTS["pre_draft"] = FabExportList(
 )
 
 
+# ---- Resurfacing widget (web: pages/jobs/roles/resurfacing/ResurfacingPage.tsx) ----
+
+FAB_EXPORT_LISTS["resurfacing"] = FabExportList(
+    "resurfacing",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "resurfacing_notes"),
+)
+
+
 def fab_export_list(list_key: Optional[str]) -> FabExportList:
     """The export set-up for ``list``; ValueError naming the known lists when it is not one."""
     key = (list_key or "fabs").strip().lower()

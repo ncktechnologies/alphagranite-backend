@@ -326,3 +326,14 @@ def test_pre_draft_columns_read_as_the_widget_shows_them():
     # "Template not needed" reads Yes when the FAB needs no template; no square footage shows a dash
     cells, _ = _cells("pre_draft", "template_needed,total_sq_ft,pre_draft_notes", {"id": 1, "template_needed": False, "total_sqft": 0})
     assert cells == ["Yes", "-", "No notes"]
+
+
+def test_resurfacing_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "current_stage": "resurface_scheduling", "status_id": 0,
+           "fab_notes": [{"stage": "resurface_scheduling", "note": "Polish the island"}]}
+    cells, skipped = _cells("resurfacing", "on_hold,fab_type,fab_id,job_no,fab_info,total_sq_ft,resurfacing_notes", row)
+    assert skipped == []
+    assert cells == [
+        "On Hold", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased", "42", "Polish the island",
+    ]
