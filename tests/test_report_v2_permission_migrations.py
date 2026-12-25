@@ -95,6 +95,7 @@ def test_downgrade_removes_only_what_was_added(connection):
 
 
 def test_the_two_migrations_follow_the_current_head():
-    assert time_in_stage.down_revision == "20261222_100000"
+    # Re-linked at merge: user_preferences (20261226_110000) comes first.
+    assert time_in_stage.down_revision == "20261226_110000"
     assert sla_delays.down_revision == time_in_stage.revision == "20261226_120000"
     assert sla_delays.revision == "20261226_120100"
