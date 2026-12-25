@@ -181,6 +181,20 @@ def test_an_est_completion_date_in_the_future_is_still_in_progress():
     assert "install" not in by_stage(timeline)
 
 
+def test_a_planned_completion_date_alone_does_not_make_a_fabrication_stage():
+    # The shop est. completion date is a plan. With no cut finished, nothing was measured in
+    # Fabrication, so a FAB still on the Job side must not show it as a finished stage.
+    facts = fixture_facts(current_stage="pre_draft_review", predraft_completed_date=None, draft_completed_date=None,
+                          slabsmith_completed_date=None, revision_start_date=None, revision_completed_date=None,
+                          sct_date=None, final_programming_completed_date=None, cnc_date=None,
+                          shop_date_schedule=None, cut_end_date=None, install_completed_date=None,
+                          shop_est_completion_date=at(10), shop_plans=[], hold_periods=[], work_seconds={})
+    timeline = build_timeline(facts, NOW)
+    assert set(by_stage(timeline)) == {"templating", "pre_draft_review"}
+    assert timeline.shop_days is None
+    assert not any("no start date" in note for note in timeline.notes)
+
+
 def test_a_shop_date_in_the_future_has_not_started():
     facts = fixture_facts(current_stage="cut_list", cut_end_date=None, shop_est_completion_date=None,
                           install_completed_date=None, shop_plans=[])

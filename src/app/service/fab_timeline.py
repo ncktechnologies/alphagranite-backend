@@ -58,6 +58,8 @@ Install            Install fabs.shop_est_completion_date       latest install_co
 [2] A date in the future isn't time spent yet: the stage is shown as still in progress
     and counted up to now. This is the one place a FAB that is still in the shop can
     differ from Turnaround Times, which counts up to the estimated date.
+    The estimated date is also a plan, not a measurement: without a finished cut there
+    is no Fabrication stage at all (Turnaround Times shows no fab_days then either).
 
 Stages with no date recorded in Odyssey (Draft review, Cost of stone, Resurfacing, WJ
 programming/scheduling) are left out rather than estimated.
@@ -496,7 +498,12 @@ def _stage_windows(facts: FabFacts) -> dict[str, tuple[Optional[datetime], Optio
         "final_programming": (facts.sct_date, facts.final_programming_completed_date),
         "cnc_programming": (facts.final_programming_completed_date, facts.cnc_date),
         "cut": (facts.shop_date_schedule, facts.cut_end_date),
-        "fabrication": (facts.cut_end_date, facts.shop_est_completion_date),
+        # The shop est. completion date is a plan: it only closes Fabrication once a cut has
+        # actually finished. On its own it measures nothing, so the stage is left out.
+        "fabrication": (
+            facts.cut_end_date,
+            facts.shop_est_completion_date if facts.cut_end_date is not None else None,
+        ),
         "install": (facts.shop_est_completion_date, facts.install_completed_date),
     }
 
