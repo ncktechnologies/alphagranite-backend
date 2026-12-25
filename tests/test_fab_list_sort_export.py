@@ -57,6 +57,8 @@ def test_text_columns_sort_without_regard_to_case():
     ("acct_name", "LEFT OUTER JOIN accounts", "ORDER BY lower(accounts.name) ASC NULLS LAST, fabs.id ASC"),
     ("sales_person_name", "LEFT OUTER JOIN users", "ORDER BY lower(users.first_name) ASC NULLS LAST, lower(users.last_name) ASC NULLS LAST, fabs.id ASC"),
     ("template_schedule", "LEFT OUTER JOIN LATERAL", "ORDER BY latest_templating.schedule_start_date ASC NULLS LAST, fabs.id ASC"),
+    # Drafting shows the job's project value under REVENUE
+    ("job_project_value", "LEFT OUTER JOIN business_jobs", "ORDER BY business_jobs.project_value ASC NULLS LAST, fabs.id ASC"),
 ])
 def test_sorting_by_a_related_column_joins_it_into_the_page_selection(sort_by, join, order):
     latest_templating = _latest_templating()
@@ -337,3 +339,115 @@ def test_resurfacing_columns_read_as_the_widget_shows_them():
         "On Hold", "STANDARD", "15961", "21076-A",
         "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased", "42", "Polish the island",
     ]
+
+
+# ---------- Drafting, Revisions, SCT, Templating, Install Scheduled widgets ----------
+
+class _Model:
+    """Stands in for a response model attached to the row (attribute access, no .get)."""
+
+    def __init__(self, **values):
+        self.__dict__.update(values)
+
+
+def test_drafting_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "job_details": {**FAB["job_details"], "project_value": 8200.0},
+           "drafting_session": {"status": "paused"}, "draft_data": {"drafter_name": "Dana Draft"}}
+    cells, skipped = _cells(
+        "drafting", "on_hold,fab_type,fab_id,job_no,fab_info,total_sq_ft,revenue,drafting_notes,draft_completed,drafter", row
+    )
+    assert skipped == []
+    assert cells == [
+        "Active", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased",
+        "42", "8200", "Draft note", "Paused", "Dana Draft",
+    ]
+    blank, _ = _cells("drafting", "total_sq_ft,revenue,draft_completed,drafter", {"id": 1, "total_sqft": 0})
+    assert blank == ["-", "-", "Not Started", "-"]
+    assert _cells("drafting", "draft_completed", {"drafting_session": {"status": "drafting"}})[0] == ["Drafting"]
+
+
+def test_revisions_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "draft_data": {"drafter_name": "Rita Revise"}, "drafting_session": {"status": "drafting"},
+           "sales_ct_data": {"revision_reason": None, "draft_note": "Move the seam", "revision_type": "Customer"},
+           "fab_notes": [{"stage": "revisions", "note": "Seam moved"}, {"stage": "drafting", "note": "Draft note"}]}
+    cells, skipped = _cells(
+        "revisions",
+        "on_hold,fab_type,fab_id,job_no,fab_info,revision_reason,total_sq_ft,draft_notes,sales_person_name,revisor,revision_type,revision_notes,timer_status",
+        row,
+    )
+    assert skipped == []
+    assert cells[5:] == ["Move the seam", "42", "Draft note", "Anna Sales", "Rita Revise", "Customer", "Seam moved", "Running"]
+    blank, _ = _cells("revisions", "revision_reason,revisor,revision_type,revision_notes,timer_status", {"id": 1})
+    assert blank == ["N/A", "\u2014", "-", "No notes", "Not Started"]
+
+
+@pytest.mark.parametrize("session, expected", [
+    ({"status": "active", "user_name": "Sam Smith"}, "Running (Sam Smith)"),
+    ({"status": "on_hold", "user_name": "Sam Smith"}, "Paused (Sam Smith)"),
+    ({"status": "Paused"}, "Paused"),
+    ({"status": "ended", "user_name": "Sam Smith"}, "Not Started"),
+    (None, "Not Started"),
+])
+def test_timer_status_reads_as_the_column_does(session, expected):
+    assert export.timer_status("session")({"session": session}) == expected
+
+
+@pytest.mark.parametrize("row, expected", [
+    ({"slab_smith_cust_needed": False, "slab_smith_ag_needed": False}, "Not Needed"),
+    ({"slab_smith_cust_needed": True, "slab_smith_ag_needed": False}, "Cust - Not Completed"),
+    ({"slab_smith_cust_needed": True, "slab_smith_ag_needed": True, "slabsmith_completed_date": "2026-01-05"}, "Completed (Cust & AG)"),
+    ({"slab_smith_ag_needed": True}, "AG - Not Completed"),
+    ({}, "-"),
+])
+def test_sct_slabsmith_status(row, expected):
+    assert export.slabsmith_status(row) == expected
+
+
+def test_sct_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "slab_smith_cust_needed": False, "slab_smith_ag_needed": True,
+           "sales_ct_data": {"is_revision_needed": True},
+           "fab_notes": [{"stage": "sales_ct", "note": "Customer approved"}, {"stage": "revisions", "note": "Second pass"}]}
+    cells, skipped = _cells(
+        "sct", "on_hold,fab_type,fab_id,job_no,fab_info,total_sq_ft,slabsmith_status,sct_notes,revenue,sales_person_name,draft_revision_notes,revised", row
+    )
+    assert skipped == []
+    assert cells[5:] == ["42", "AG - Not Completed", "Customer approved", "1250.5", "Anna Sales", "Second pass", "Yes"]
+    blank, _ = _cells("sct", "total_sq_ft,revenue,revised,sct_notes", {"id": 1})
+    assert blank == ["-", "-", "No", "No notes"]
+
+
+def test_templating_columns_read_as_the_widget_shows_them():
+    cells, skipped = _cells("templating", "on_hold,fab_type,fab_id,job_no,fab_info,total_sq_ft,templating_notes,templater")
+    assert skipped == []
+    assert cells == [
+        "Active", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased", "42", "No notes", "Tom Field",
+    ]
+    # a FAB whose job has no number or name falls back to the job id, as on screen
+    no_job, _ = _cells("templating", "job_no,fab_info,templater", {"id": 1, "job_id": 77, "account_name": "Smith Homes"})
+    assert no_job == ["77", "Smith Homes - Job 77", "-"]
+
+
+def test_install_scheduled_columns_read_as_the_widget_shows_them():
+    from datetime import datetime
+
+    row = {**FAB, "gp": 410.25, "install_confirm": True, "shop_current_stage": "edging",
+           "install_details": _Model(
+               installer_name="Crew 2", extra_crew_1_name="Ed", extra_crew_2_name=None, extra_crew_3_name="Flo",
+               scheduled_install_date=datetime(2026, 2, 10, 8, 0), is_completed=False),
+           "fab_notes": [{"stage": "install_scheduling", "note": "Gate code 1234"}]}
+    cells, skipped = _cells(
+        "install_scheduled",
+        "on_hold,fab_type,fab_id,job_no,fab_info,total_sq_ft,revenue,gp,percent_complete,install_scheduling_notes,"
+        "install_completion_notes,installer,extra_crew,install_date,install_confirmed,install_completed,shop_status",
+        row,
+    )
+    assert skipped == []
+    assert cells[5:] == ["42", "1250.5", "410.25", "37.5%", "Gate code 1234", "No notes", "Crew 2", "Ed, Flo",
+                         "Feb 10, 2026", "Yes", "No", "edging"]
+    blank, _ = _cells(
+        "install_scheduled", "revenue,gp,percent_complete,installer,extra_crew,install_date,install_confirmed,install_completed,shop_status",
+        {"id": 1, "percentage_completion": 100.0, "gp": 0},
+    )
+    assert blank == ["-", "", "100%", "-", "-", "-", "-", "-", "-"]

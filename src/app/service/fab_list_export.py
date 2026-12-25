@@ -164,7 +164,7 @@ FAB_EXPORT_COLUMNS: dict[str, ExportColumn] = {
     "gp": ExportColumn("GP", _field("gp", _number)),
     "percent_complete": ExportColumn("SHOP % COMPLETE", percent_complete),
     "current_stage": ExportColumn("CURRENT STAGE", current_stage),
-    "shop_status": ExportColumn("SHOP STATUS", lambda row: stage_label(row.get("shop_current_stage"))),
+    "shop_status": ExportColumn("SHOP STATUS", lambda row: row.get("shop_current_stage") or "-"),
     "on_hold": ExportColumn("ON HOLD", lambda row: "On Hold" if row.get("status_id") == 0 else "Active"),
     "install_date": ExportColumn("INSTALL DATE", lambda row: display_date(_install(row).get("scheduled_install_date"))),
     "installer": ExportColumn("INSTALLER", lambda row: _text(_install(row).get("installer_name"))),
@@ -328,6 +328,170 @@ FAB_EXPORT_LISTS["pre_draft"] = FabExportList(
 FAB_EXPORT_LISTS["resurfacing"] = FabExportList(
     "resurfacing",
     ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "resurfacing_notes"),
+)
+
+
+# ---- The other stage widgets on GET /fabs (web: pages/jobs/roles/*) ----
+
+def _nested(row: FabRow, key: str, field: str) -> Any:
+    """row[key][field] where row[key] may be missing, a dict, or a response model."""
+    data = row.get(key)
+    if data is None:
+        return None
+    if isinstance(data, Mapping):
+        return data.get(field)
+    return getattr(data, field, None)
+
+
+def _number_or_dash(value: Any) -> str:
+    """The number, or "-" when there is none (zero included, as the widgets show it)."""
+    return _number(value or None) or "-"
+
+
+_TOTAL_SQ_FT_OR_DASH = ExportColumn("TOTAL SQ FT", lambda row: _number_or_dash(row.get("total_sqft")))
+_FAB_REVENUE_OR_DASH = ExportColumn("REVENUE", lambda row: _number_or_dash(row.get("revenue")))
+
+_TIMER_RUNNING = {"drafting", "active", "running"}
+_TIMER_PAUSED = {"paused", "on_hold"}
+
+
+def timer_status(session_field: str) -> Callable[[FabRow], str]:
+    """The stage timer column: Running / Paused / Not Started, with who is on it when known."""
+
+    def value(row: FabRow) -> str:
+        status = str(_nested(row, session_field, "status") or "").strip().lower()
+        if status in _TIMER_RUNNING:
+            label = "Running"
+        elif status in _TIMER_PAUSED:
+            label = "Paused"
+        else:
+            return "Not Started"
+        user = _nested(row, session_field, "user_name")
+        return f"{label} ({user})" if user else label
+
+    return value
+
+
+def _draft_status(row: FabRow) -> str:
+    status = _nested(row, "drafting_session", "status")
+    return {"drafting": "Drafting", "paused": "Paused"}.get(status, "Not Started")
+
+
+def slabsmith_status(row: FabRow) -> str:
+    """SCT's SlabSmith Status: who needs it (customer, AG or both) and whether it is done."""
+    customer, ag = row.get("slab_smith_cust_needed"), row.get("slab_smith_ag_needed")
+    if customer is False and ag is False:
+        return "Not Needed"
+    needed = " & ".join(name for name, wanted in (("Cust", customer), ("AG", ag)) if wanted is True)
+    if not needed:
+        return "-"
+    return f"Completed ({needed})" if row.get("slabsmith_completed_date") else f"{needed} - Not Completed"
+
+
+def _templating_fab_info(row: FabRow) -> str:
+    """FAB INFO on Templating: a FAB whose job has no name shows as "Job <id>"."""
+    job = _job(row)
+    return fab_info({**row, "job_details": {**job, "name": job.get("name") or f"Job {row.get('job_id')}"}})
+
+
+def _extra_crew(row: FabRow) -> str:
+    names = [_nested(row, "install_details", f"extra_crew_{number}_name") for number in (1, 2, 3)]
+    return ", ".join(str(name) for name in names if name and name != "0") or "-"
+
+
+def _yes_no_or_dash(value: Any) -> str:
+    return "Yes" if value is True else "No" if value is False else "-"
+
+
+def _install_gp(row: FabRow) -> str:
+    value = row.get("gp")
+    return "-" if value is None else (_number(value) if value else "")
+
+
+def _install_percent(row: FabRow) -> str:
+    value = row.get("percentage_completion")
+    return "-" if value is None else f"{_number(value)}%"
+
+
+FAB_EXPORT_LISTS["drafting"] = FabExportList(
+    "drafting",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "revenue", "drafting_notes",
+     "draft_completed", "drafter"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        # Drafting shows the job's project value under REVENUE.
+        "revenue": ExportColumn("REVENUE", lambda row: _number_or_dash(_job(row).get("project_value"))),
+        "draft_completed": ExportColumn("DRAFT Status", _draft_status),
+        "drafter": ExportColumn("DRAFTER", lambda row: _nested(row, "draft_data", "drafter_name") or "-"),
+    },
+)
+
+FAB_EXPORT_LISTS["revisions"] = FabExportList(
+    "revisions",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "revision_reason", "total_sq_ft", "draft_notes",
+     "sales_person_name", "revisor", "revision_type", "revision_notes", "timer_status"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "revision_reason": ExportColumn(
+            "REVISION REASON",
+            lambda row: _nested(row, "sales_ct_data", "revision_reason")
+            or _nested(row, "sales_ct_data", "draft_note") or "N/A",
+        ),
+        "revisor": ExportColumn("REVISOR", lambda row: _nested(row, "draft_data", "drafter_name") or _NO_VALUE),
+        "revision_type": ExportColumn(
+            "REVISION TYPE", lambda row: _nested(row, "sales_ct_data", "revision_type") or "-"
+        ),
+        "timer_status": ExportColumn("REVISION Status", timer_status("drafting_session")),
+    },
+)
+
+FAB_EXPORT_LISTS["sct"] = FabExportList(
+    "sct",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "slabsmith_status", "sct_notes",
+     "revenue", "sales_person_name", "draft_revision_notes", "revised"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "revenue": _FAB_REVENUE_OR_DASH,
+        "slabsmith_status": ExportColumn("SLABSMITH STATUS", slabsmith_status),
+        "revised": ExportColumn(
+            "REVISED?", lambda row: _yes_no(_nested(row, "sales_ct_data", "is_revision_needed"))
+        ),
+    },
+)
+
+FAB_EXPORT_LISTS["templating"] = FabExportList(
+    "templating",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "templating_notes", "templater"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "job_no": ExportColumn("JOB NO", lambda row: _text(_job(row).get("job_number") or row.get("job_id"))),
+        "fab_info": ExportColumn("FAB INFO", _templating_fab_info),
+        "templater": ExportColumn("TEMPLATER", lambda row: row.get("technician_name") or "-"),
+    },
+)
+
+FAB_EXPORT_LISTS["install_scheduled"] = FabExportList(
+    "install-scheduled",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "revenue", "gp", "percent_complete",
+     "install_scheduling_notes", "install_completion_notes", "installer", "extra_crew", "install_date",
+     "install_confirmed", "install_completed", "shop_status"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "revenue": _FAB_REVENUE_OR_DASH,
+        "gp": ExportColumn("GP", _install_gp),
+        "percent_complete": ExportColumn("% COMPLETE", _install_percent),
+        "installer": ExportColumn(
+            "INSTALLER", lambda row: _nested(row, "install_details", "installer_name") or row.get("installer") or "-"
+        ),
+        "extra_crew": ExportColumn("EXTRA CREW", _extra_crew),
+        "install_date": ExportColumn(
+            "INSTALL DATE", lambda row: display_date(_nested(row, "install_details", "scheduled_install_date")) or "-"
+        ),
+        "install_confirmed": ExportColumn("INSTALL CONFIRMED", lambda row: _yes_no_or_dash(row.get("install_confirm"))),
+        "install_completed": ExportColumn(
+            "INSTALL COMPLETED", lambda row: _yes_no_or_dash(_nested(row, "install_details", "is_completed"))
+        ),
+    },
 )
 
 
