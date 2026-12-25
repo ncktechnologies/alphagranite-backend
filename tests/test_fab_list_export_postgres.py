@@ -306,3 +306,57 @@ async def test_stage_widget_export_matches_the_stage_list_in_its_own_order(api):
                        "TOTAL SQ FT", "Pre-Draft Notes", "REVIEW COMPLETED"]
     assert [row[4] for row in rows[1:]] == paged_ids  # every FAB of the stage, in the widget's order
     assert int(response.headers["x-export-row-count"]) == total
+
+
+# ---------- the other stage widgets: every column of every list, against real rows ----------
+
+@pytest.mark.parametrize("list_key, stage", [
+    ("drafting", "drafting"),
+    ("revisions", "drafting"),
+    ("sct", "sales_ct"),
+    ("templating", "drafting"),
+    ("install_scheduled", "sales_ct"),
+    ("cut_list", "sales_ct"),
+])
+async def test_each_widget_exports_all_its_columns_for_every_fab_of_the_stage(api, list_key, stage):
+    from src.app.service.fab_list_export import FAB_EXPORT_LISTS
+
+    export_list = FAB_EXPORT_LISTS[list_key]
+    total = await _total(api, current_stage=stage)
+    response = await api.get("/api/v1/fabs", params={
+        "format": "csv", "scope": "all", "list": list_key, "current_stage": stage,
+        "columns": ",".join(export_list.columns),  # every column the server knows for this table
+    })
+    assert response.status_code == 200, response.text
+    assert "x-export-skipped-columns" not in response.headers
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0] == [column.label for column in export_list.columns.values()]
+    assert len(rows) - 1 == total >= 300
+    assert all(len(row) == len(rows[0]) for row in rows)
+
+
+async def test_install_scheduled_cells_come_from_the_install_schedule(api):
+    response = await api.get("/api/v1/fabs", params={
+        "format": "csv", "scope": "all", "list": "install_scheduled",
+        "columns": "fab_id,install_date,install_completed,installer,extra_crew",
+    })
+    assert response.status_code == 200, response.text
+    rows = {row[0]: row[1:] for row in csv.reader(io.StringIO(response.text.lstrip("\ufeff")))}
+    assert rows["107"][1] == "Yes" and rows["107"][0] not in ("", "-")
+    assert rows["1107"][1] == "No" and rows["1107"][0] not in ("", "-")
+    assert rows["8"] == ["-", "-", "-", "-"]  # never scheduled
+
+
+async def test_drafting_sorts_by_the_job_project_value(api):
+    response = await api.get("/api/v1/fabs", params={
+        "skip": 0, "limit": 5, "current_stage": "drafting", "sort_by": "job_project_value", "sort_dir": "desc",
+    })
+    assert response.status_code == 200, response.text
+    assert len(response.json()["data"]["data"]) == 5
+
+
+@pytest.mark.parametrize("sort_by", ["gp", "wj_linft", "saw_miter_lnft"])
+async def test_cut_list_sort_columns_run(api, sort_by):
+    response = await api.get("/api/v1/fabs", params={"skip": 0, "limit": 5, "sort_by": sort_by, "sort_dir": "desc"})
+    assert response.status_code == 200, response.text
+    assert len(response.json()["data"]["data"]) == 5

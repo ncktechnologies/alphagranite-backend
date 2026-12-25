@@ -269,3 +269,43 @@ async def test_export_needs_a_signed_in_user(sessions):
     async with _client(sessions, None) as client:
         response = await client.get("/api/v1/jobs", params={"format": "csv", "scope": "all"})
         assert response.status_code == 401
+
+
+# ---------- Need to Invoice (both tabs export from GET /jobs) ----------
+
+INVOICE_HEADINGS = ["JOB NAME", "JOB NUMBER", "PROJECT VALUE", "CREATED AT", "SALES PERSON", "ACCOUNT NAME",
+                    "JOB NOTE", "ACCOUNTING NOTE"]
+
+
+async def _csv(api, **params):
+    response = await api.get("/api/v1/jobs", params={"format": "csv", "scope": "all", **params})
+    assert response.status_code == 200, response.text
+    return response, list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+
+
+async def test_need_to_invoice_exports_every_job_waiting_for_an_invoice(api):
+    total = await _total(api, need_to_invoice="true")
+    response, rows = await _csv(api, list="need_to_invoice", need_to_invoice="true", sort_by="job_number")
+    assert 'filename="need-to-invoice.csv"' in response.headers["content-disposition"]
+    assert rows[0] == INVOICE_HEADINGS
+    assert len(rows) - 1 == total > 100  # more than a page
+    assert rows[1] == ["Adams Kitchen 6", "20006", "$78.50", "Jan 05, 2026", "ben Sales", "N/A", "", ""]
+
+
+async def test_invoiced_tab_exports_the_invoiced_jobs_with_their_status(api, sessions):
+    async with sessions() as db:
+        await db.execute(
+            BusinessJob.__table__.update().where(BusinessJob.id.in_([6, 12]))
+            .values(invoiced_at=datetime(2026, 1, 9, tzinfo=timezone.utc))
+        )
+        await db.commit()
+    response, rows = await _csv(api, list="invoiced", is_invoiced="true", sort_by="job_number")
+    assert 'filename="invoiced-jobs.csv"' in response.headers["content-disposition"]
+    assert rows[0] == [*INVOICE_HEADINGS, "INVOICED STATUS"]
+    assert [(row[1], row[-1]) for row in rows[1:]] == [("20006", "Invoiced"), ("20012", "Invoiced")]
+
+
+async def test_an_unknown_export_list_is_refused(api):
+    response = await api.get("/api/v1/jobs", params={"format": "csv", "scope": "all", "list": "nope"})
+    assert response.status_code == 400
+    assert "Choose one of: invoiced, jobs, need_to_invoice" in response.json()["detail"]
