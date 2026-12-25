@@ -305,6 +305,24 @@ FAB_EXPORT_LISTS["job_status"] = FabExportList(
 )
 
 
+# ---- Pre-draft widget (web: pages/jobs/roles/predraft/PredraftPage.tsx) ----
+
+FAB_EXPORT_LISTS["pre_draft"] = FabExportList(
+    "pre-draft",
+    ("on_hold", "template_needed", "template_received", "fab_type", "fab_id", "job_no", "fab_info",
+     "total_sq_ft", "pre_draft_notes", "review_completed"),
+    {
+        # The column is headed "Template not needed", so it reads the other way round.
+        "template_needed": ExportColumn("Template not needed", lambda row: "No" if row.get("template_needed") else "Yes"),
+        "template_received": ExportColumn("TEMPLATE RECEIVED", lambda row: _yes_no(row.get("template_received"))),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", lambda row: _number(row.get("total_sqft") or None) or "-"),
+        "review_completed": ExportColumn(
+            "REVIEW COMPLETED", lambda row: _yes_no(row.get("current_stage") == "completed")
+        ),
+    },
+)
+
+
 def fab_export_list(list_key: Optional[str]) -> FabExportList:
     """The export set-up for ``list``; ValueError naming the known lists when it is not one."""
     key = (list_key or "fabs").strip().lower()

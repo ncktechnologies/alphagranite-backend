@@ -307,3 +307,22 @@ def test_install_date_filter_uses_the_latest_install_schedule_end_date():
     assert "SELECT install_schedulings.scheduled_end_date" in sql or "scheduled_end_date" in sql
     assert "ORDER BY" in sql and "DESC LIMIT" in sql and "AS DATE) >=" in sql
     assert fabs._install_end_date_conditions(None, None) == []
+
+
+# ---------- Pre-draft widget ----------
+
+def test_pre_draft_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "current_stage": "pre_draft_review", "template_needed": True, "template_received": False,
+           "fab_notes": [{"stage": "pre_draft_review", "note": "Check the sink cut-out"}]}
+    cells, skipped = _cells(
+        "pre_draft", "on_hold,template_needed,template_received,fab_type,fab_id,job_no,fab_info,total_sq_ft,pre_draft_notes,review_completed", row
+    )
+    assert skipped == []
+    assert cells == [
+        "Active", "No", "No", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased",
+        "42", "Check the sink cut-out", "No",
+    ]
+    # "Template not needed" reads Yes when the FAB needs no template; no square footage shows a dash
+    cells, _ = _cells("pre_draft", "template_needed,total_sq_ft,pre_draft_notes", {"id": 1, "template_needed": False, "total_sqft": 0})
+    assert cells == ["Yes", "-", "No notes"]

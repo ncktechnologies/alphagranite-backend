@@ -284,3 +284,25 @@ async def test_job_status_sort_columns_run(api, sort_by):
     if sort_by == "install_end_date":
         # scheduled FABs first, latest install first; unscheduled FABs sort last
         assert [fab["id"] for fab in response.json()["data"]["data"]][:12] == [1107, 1007, 907, 807, 707, 607, 507, 407, 307, 207, 107, 7]
+
+
+# ---------- a stage widget (Pre-draft / Drafting stage filter) ----------
+
+async def test_stage_widget_export_matches_the_stage_list_in_its_own_order(api):
+    params = {"current_stage": "drafting"}
+    total = await _total(api, **params)
+    assert 0 < total < FAB_COUNT
+    paged_ids: list[str] = []
+    for skip in range(0, total, 100):
+        response = await api.get("/api/v1/fabs", params={"skip": skip, "limit": 100, **params})
+        paged_ids += [str(fab["id"]) for fab in response.json()["data"]["data"]]
+    response = await api.get("/api/v1/fabs", params={
+        "format": "csv", "scope": "all", "list": "pre_draft", **params,
+        "columns": "on_hold,template_needed,template_received,fab_type,fab_id,job_no,fab_info,total_sq_ft,pre_draft_notes,review_completed",
+    })
+    assert response.status_code == 200, response.text
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0] == ["ON HOLD", "Template not needed", "TEMPLATE RECEIVED", "FAB TYPE", "FAB ID", "JOB NO", "FAB INFO",
+                       "TOTAL SQ FT", "Pre-Draft Notes", "REVIEW COMPLETED"]
+    assert [row[4] for row in rows[1:]] == paged_ids  # every FAB of the stage, in the widget's order
+    assert int(response.headers["x-export-row-count"]) == total
