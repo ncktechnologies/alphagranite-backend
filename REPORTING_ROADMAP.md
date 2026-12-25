@@ -83,3 +83,21 @@ Client sample workbook themes are covered as follows:
 2. Freeze KPI definitions (single source of truth).
 3. Implement phase-2 labor cost and exports.
 4. Automate weekly management packet.
+
+## Reporting v2 - Time per FAB and SLA delays (M2)
+
+Base route prefix: `/api/v1/reports` (router: `src/app/routers/fab_time_reports.py`)
+
+1. `GET /time-in-stage`
+- Purpose: Working days each FAB spent on the Job side and the Shop side, with the longest stages, days on hold and hands-on (timer) time.
+- Filters: `start_date`, `end_date`, `date_basis` (`created` | `shop_completion`), `account_id`, `job_id`, `job_number`, `fab_id`, `fab_type`, `stage`, `side`, `limit`
+- `format=csv` returns every matching row. Permission: `time_in_stage` (read).
+
+2. `GET /time-in-stage/fabs/{fab_id}`
+- Purpose: One FAB's stage-by-stage timeline (entered, exited, working days, on hold, hands-on, waiting) with each stage's SLA result and the FAB's hold periods.
+
+3. `GET /sla-delays?level=fab|job|account`
+- Purpose: Stages that went over their SLA Settings target. `fab` lists each breached stage (target vs actual); `job` and `account` roll those up (FABs over SLA, total days over target, worst stage).
+- Filters: as above, plus `exclude_hold_days`, `include_on_time`. `format=csv` returns every matching row. Permission: `sla_delays` (read).
+
+Where each stage's dates come from is documented in `src/app/service/fab_timeline.py`. The stage days equal the Turnaround Times report for the same FAB (`tests/test_fab_timeline_reconciliation.py`).
