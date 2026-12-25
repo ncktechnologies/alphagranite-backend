@@ -116,7 +116,8 @@ def export_cell(value: Any) -> str:
     if isinstance(value, bool):
         return "Yes" if value else "No"
     text = str(value).replace("\u00a0", " ")
-    if text[:1] in ("=", "+", "-", "@") and not _NUMBER.match(text):
+    # A lone "-" is the tables' placeholder for "nothing", not a formula.
+    if len(text) > 1 and text[0] in ("=", "+", "-", "@") and not _NUMBER.match(text):
         return "'" + text
     return text
 

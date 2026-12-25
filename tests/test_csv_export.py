@@ -91,6 +91,7 @@ def test_bad_column_requests_are_refused_with_400(columns, headers):
     ("+1 (512) 555-0100", "'+1 (512) 555-0100"),
     ("@handle", "'@handle"),
     ("-oak", "'-oak"),
+    ("-", "-"),                            # the tables' "nothing here" placeholder
 ])
 def test_cells_are_written_as_plain_text(value, expected):
     assert export_cell(value) == expected
