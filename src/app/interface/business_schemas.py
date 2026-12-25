@@ -312,6 +312,11 @@ class FabCreate(BaseModel):
         return value
 
 
+class FabHoldRequest(BaseModel):
+    """Optional body for the ON HOLD switch: why the FAB is put on hold or released."""
+    reason: Optional[str] = Field(None, max_length=1000, description="Why the FAB is put on hold or released (optional)")
+
+
 class FabRemovalRequest(BaseModel):
     """Delete or archive a FAB: the reason is stored in the audit trail."""
     reason: str = Field(..., min_length=3, max_length=1000, description="Why the FAB is being removed (e.g. scope of work changed)")
@@ -481,6 +486,8 @@ class FabResponse(BaseModel):
     has_pending_shop_revision: Optional[bool] = None
     status_slug: Optional[str] = None  # e.g. active, on_hold, archived, deleted
     removal: Optional[dict] = None  # who deleted/archived the FAB, when and why (null unless removed)
+    # Who put the FAB on hold: {on_hold, set_by_user, set_by_user_id, department, role, set_at, reason, source}
+    hold_info: Optional[dict] = None
 
     predraft_completed_date: Optional[datetime] = None
     template_review_complete: Optional[bool] = None

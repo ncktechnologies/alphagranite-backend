@@ -38,7 +38,7 @@ from src.app.interface.generated_schemas import ShopRevision
 
 from src.app.interface.business_schemas import (
     FabCreate, FabUpdate, FabResponse, FabStageUpdate, ResurfaceSchedulingResponse, InstallSchedulingResponse,
-    FabRemovalRequest,
+    FabRemovalRequest, FabHoldRequest,
 )
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
@@ -49,6 +49,7 @@ from src.app.utils.permissions import PermissionChecker
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS, REMOVED_FAB_STATUS_SLUGS
 from src.app.database.audit_trail import AuditTrail
 from src.app.service import fab_removal
+from src.app.service import audit, fab_hold
 from src.app.service.job_crud import job_number_search_condition
 
 
@@ -2649,6 +2650,7 @@ async def get_fab(
         await fab_removal.latest_removal_info(db, fab_id)
         if fab_dict["status_slug"] in REMOVED_FAB_STATUS_SLUGS else None
     )
+    fab_dict["hold_info"] = await fab_hold.get_hold_info(db, fab_id, fab_dict.get("status_id"))
 
     message = "Fab fetched successfully"
     if fab_dict.get("current_stage") == "templating" and fab_dict.get("updated_at") is None:
@@ -3809,10 +3811,18 @@ async def get_all_stages(
 async def toggle_fab_hold(
     fab_id: int,
     on_hold: bool = Query(..., description="Set fab on hold (true) or release it (false)"),
+    reason: Optional[str] = Query(
+        None, max_length=fab_hold.MAX_REASON_LENGTH, description="Why (optional; or send it in the body)"
+    ),
+    payload: Optional[FabHoldRequest] = None,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    """Toggle FAB hold status using valid status.value_id values."""
+    """Toggle FAB hold status using valid status.value_id values.
+
+    Each hold and release is recorded with the user, their department and role,
+    the time and the optional reason (see ``service/fab_hold.py``).
+    """
     logger.info(
         "[FAB HOLD] Request received fab_id=%s on_hold=%s user_id=%s",
         fab_id,
@@ -3886,6 +3896,10 @@ async def toggle_fab_hold(
     previous_status_id = fab.status_id
     fab.status_id = hold_status_id if on_hold else active_status_id
     fab.updated_by = current_user.id
+    await fab_hold.record_hold_change(
+        db, fab, current_user, previous_status_id, hold_status_id,
+        reason=(payload.reason if payload else None) or reason, request_path=f"/fabs/{fab_id}/hold",
+    )
 
     logger.info(
         "[FAB HOLD] Updating fab_id=%s from status_id=%s to status_id=%s",
@@ -3915,7 +3929,8 @@ async def toggle_fab_hold(
     )
     
     return success_response(
-        {"fab_id": fab_id, "on_hold": on_hold, "status_id": fab.status_id},
+        {"fab_id": fab_id, "on_hold": on_hold, "status_id": fab.status_id,
+         "hold_info": await fab_hold.get_hold_info(db, fab_id, fab.status_id)},
         f"FAB {fab_id} {'placed on hold' if on_hold else 'released from hold'}"
     )
 
