@@ -198,6 +198,12 @@ async def test_export_has_every_filtered_job_and_the_table_headings(api, filters
     assert len({row[2] for row in rows[1:]}) == total
 
 
+async def test_the_export_says_how_many_rows_it_has(api):
+    response = await api.get("/api/v1/jobs", params={"format": "csv", "scope": "all", "sales_person_id": BEN})
+    assert int(response.headers["x-export-row-count"]) == await _total(api, sales_person_id=BEN)
+    assert "X-Export-Row-Count" in response.headers["access-control-expose-headers"]
+
+
 async def test_unfiltered_export_is_larger_than_one_page_and_one_batch(api):
     assert await _total(api) == JOB_COUNT
     assert len(await _export(api)) - 1 == JOB_COUNT

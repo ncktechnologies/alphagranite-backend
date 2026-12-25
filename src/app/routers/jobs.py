@@ -284,7 +284,7 @@ async def _export_jobs(
         async def one_page():
             yield jobs
 
-        return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, one_page()), skipped)
+        return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, one_page()), skipped, row_count=len(jobs))
 
     job_ids = await job_crud.get_job_ids(db, **filters, sort_by=sort_by, sort_dir=sort_dir)
     ensure_within_export_limit(len(job_ids))
@@ -300,7 +300,7 @@ async def _export_jobs(
         finally:
             await db.close()
 
-    return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, batches()), skipped)
+    return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, batches()), skipped, row_count=len(job_ids))
 
 
 @router.get("/jobs/sales-persons", response_model=SuccessResponse[List[dict]])

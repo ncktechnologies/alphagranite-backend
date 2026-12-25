@@ -22,6 +22,7 @@ EXPORT_BATCH_SIZE = 500
 
 UTF8_BOM = "\ufeff"
 SKIPPED_COLUMNS_HEADER = "X-Export-Skipped-Columns"
+ROW_COUNT_HEADER = "X-Export-Row-Count"
 
 ValueGetter = Callable[[dict], Any]
 ResolvedColumn = tuple[str, ValueGetter]
@@ -156,13 +157,21 @@ def export_filename(name: str) -> str:
     return f"{stem}.csv"
 
 
-def csv_response(filename: str, content: AsyncIterator[str], skipped: Sequence[str] = ()) -> StreamingResponse:
+def csv_response(
+    filename: str,
+    content: AsyncIterator[str],
+    skipped: Sequence[str] = (),
+    row_count: Optional[int] = None,
+) -> StreamingResponse:
+    """The CSV download. ``row_count`` (when known up front) lets the web say how many rows are coming."""
     headers = {
         "Content-Disposition": f'attachment; filename="{export_filename(filename)}"',
         # Let the web app read the file name and any left-out columns across origins.
-        "Access-Control-Expose-Headers": f"Content-Disposition, {SKIPPED_COLUMNS_HEADER}",
+        "Access-Control-Expose-Headers": f"Content-Disposition, {SKIPPED_COLUMNS_HEADER}, {ROW_COUNT_HEADER}",
         "Cache-Control": "no-store",
     }
     if skipped:
         headers[SKIPPED_COLUMNS_HEADER] = ",".join(skipped)
+    if row_count is not None:
+        headers[ROW_COUNT_HEADER] = str(row_count)
     return StreamingResponse(content, media_type="text/csv", headers=headers)

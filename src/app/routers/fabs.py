@@ -1320,7 +1320,7 @@ async def get_fabs(
 
     if templating_fab_ids is not None and len(templating_fab_ids) == 0:
         if export:
-            return csv_response(export_filename, stream_csv(export_columns, _no_export_batches()), skipped_columns)
+            return csv_response(export_filename, stream_csv(export_columns, _no_export_batches()), skipped_columns, row_count=0)
         return {
             "success": True,
             "message": "FABs retrieved successfully",
@@ -1411,6 +1411,7 @@ async def get_fabs(
             export_filename,
             stream_csv(export_columns, _fab_export_batches(db, export_ids, latest_templating)),
             skipped_columns,
+            row_count=len(export_ids),
         )
 
     query = _paginate_fab_list_query(
@@ -1426,7 +1427,9 @@ async def get_fabs(
     fabs = await _hydrate_fab_list_rows(db, rows)
 
     if export == "page":
-        return csv_response(export_filename, stream_csv(export_columns, _one_export_batch(fabs)), skipped_columns)
+        return csv_response(
+            export_filename, stream_csv(export_columns, _one_export_batch(fabs)), skipped_columns, row_count=len(fabs),
+        )
 
     # Step 7: Get total count with stage-specific date filtering
     count_query = select(func.count(Fab.id)).select_from(Fab)
