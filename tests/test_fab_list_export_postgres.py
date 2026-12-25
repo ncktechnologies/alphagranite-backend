@@ -12,7 +12,7 @@ import csv
 import io
 import os
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -30,6 +30,7 @@ from src.app.database.business_job import BusinessJob
 from src.app.database.fab import Fab
 from src.app.database.status import Status
 from src.app.database.user import User
+from src.app.interface.generated_schemas import InstallScheduling
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import fabs
 from src.app.database.fab_visibility import REMOVED_FAB_STATUS_SLUGS
@@ -43,6 +44,7 @@ pytestmark = [
 ANNA, BEN = 901, 902
 ACTIVE, ON_HOLD, REMOVED = 1, 0, 77
 FAB_COUNT = 1203  # more than two export batches and many pages
+INSTALL_START = datetime(2026, 2, 1, 15, 0, tzinfo=timezone.utc)
 VIEW_ALL_COLUMNS = "fab_type,fab_id,job_no,fab_info,total_sq_ft,percent_complete,sct_completed,current_stage,on_hold"
 VIEW_ALL_HEADERS = '["FAB TYPE","FAB ID","JOB NO","FAB INFO","TOTAL SQ FT","SHOP % COMPLETE","SCT COMPLETED","CURRENT STAGE","ON HOLD"]'
 
@@ -73,7 +75,7 @@ async def api():
     async with engine.begin() as conn:
         await conn.run_sync(_create_tables)
         await conn.execute(text("SET session_replication_role = replica"))  # seed without every lookup table
-        await conn.execute(text("TRUNCATE fabs, business_jobs, accounts, users, status CASCADE"))
+        await conn.execute(text("TRUNCATE fabs, business_jobs, accounts, users, status, install_schedulings CASCADE"))
         for value_id, name, slug in [(ACTIVE, "Active", "active"), (ON_HOLD, "On Hold", "on-hold"), (REMOVED, "Removed", removed_slug)]:
             await conn.execute(Status.__table__.insert(), {"value_id": value_id, "name": name, "slug": slug})
         for user_id, first in [(ANNA, "Anna"), (BEN, "ben")]:
@@ -98,6 +100,19 @@ async def api():
                 "sct_completed_date": now if fab_id % 5 == 0 else None,
             }
             for fab_id in range(1, FAB_COUNT + 1)
+        ])
+        # Install schedules for FABs 7, 107, ... 1107: one day later each; FAB 7 was rescheduled.
+        scheduled = [fab_id for fab_id in range(1, FAB_COUNT + 1) if fab_id % 100 == 7]
+        await conn.execute(InstallScheduling.__table__.insert(), [
+            {"fab_id": 7, "scheduled_install_date": INSTALL_START - timedelta(days=30),
+             "scheduled_end_date": INSTALL_START - timedelta(days=30), "is_completed": False, "status_id": ACTIVE,
+             "created_at": now},
+            *[
+                {"fab_id": fab_id, "scheduled_install_date": INSTALL_START + timedelta(days=fab_id // 100),
+                 "scheduled_end_date": INSTALL_START + timedelta(days=fab_id // 100), "is_completed": fab_id == 107,
+                 "status_id": ACTIVE, "created_at": now}
+                for fab_id in scheduled
+            ],
         ])
         # A removed (deleted/archived) FAB must stay out of the list and the export.
         await conn.execute(Fab.__table__.insert(), {
@@ -217,3 +232,55 @@ async def test_an_export_over_the_row_limit_is_refused_with_a_clear_message(api,
     response = await api.get("/api/v1/fabs", params={"format": "csv", "scope": "all"})
     assert response.status_code == 400
     assert "1,203 rows, which is more than the 1,000 row limit" in response.json()["detail"]
+
+
+# ---------- Job Status ----------
+
+JOB_STATUS_COLUMNS = "fab_id,job_no,fab_info,pieces,total_sq_ft,template,sct,slabsmith,install_date,installed"
+
+
+async def _job_status_export(api, **params) -> list[list[str]]:
+    response = await api.get("/api/v1/fabs", params={
+        "format": "csv", "scope": "all", "list": "job_status", "columns": JOB_STATUS_COLUMNS,
+        "sort_by": "job_number_desc", **params,
+    })
+    assert response.status_code == 200, response.text
+    assert 'filename="job-status.csv"' in response.headers["content-disposition"]
+    return list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+
+
+async def test_job_status_export_has_every_fab_in_job_number_order(api):
+    rows = await _job_status_export(api)
+    assert rows[0] == ["FAB ID", "JOB #", "FAB INFO", "# OF PIECES", "TOTAL SQ FT", "TEMPLATE", "SCT", "SLABSMITH COMPLETED", "INSTALL DATE", "INSTALLED"]
+    assert len(rows) - 1 == await _total(api, sort_by="job_number_desc") == FAB_COUNT
+    job_numbers = [int(row[1]) for row in rows[1:]]
+    assert job_numbers == sorted(job_numbers, reverse=True)
+
+
+async def test_job_status_cells_use_the_latest_install_schedule(api):
+    rows = {row[0]: row for row in (await _job_status_export(api))[1:]}
+    # FAB 7 was rescheduled: the later schedule's end date shows. The shop is in Chicago (9 am there).
+    assert rows["7"] == ["7", "21008", "Smith Homes - Job 8", "\u2014", "48.00", "\u2014", "\u2014", "\u2014", "02/01/2026", "No"]
+    assert rows["107"][8:] == ["02/02/2026", "Yes"]
+    assert rows["8"][8:] == ["\u2014", "No"]
+
+
+@pytest.mark.parametrize("dates, expected", [
+    ({"install_date_start": "2026-02-01", "install_date_end": "2026-02-28"}, 12),
+    ({"install_date_start": "2026-02-03", "install_date_end": "2026-02-05"}, 3),
+    ({"install_date_end": "2026-02-01"}, 1),       # FAB 7 by its latest schedule, not the January one
+    ({"install_date_start": "2026-03-01"}, 0),
+    ({"install_date_start": "2026-01-01", "install_date_end": "2026-01-31"}, 0),  # the replaced schedule does not count
+])
+async def test_install_date_filter_applies_to_the_list_and_the_export(api, dates, expected):
+    assert await _total(api, **dates) == expected
+    assert len(await _job_status_export(api, **dates)) - 1 == expected
+
+
+@pytest.mark.parametrize("sort_by", ["install_end_date", "cost_of_stone", "revised", "slabsmith_completed_date", "revenue"])
+async def test_job_status_sort_columns_run(api, sort_by):
+    response = await api.get("/api/v1/fabs", params={"limit": 30, "sort_by": sort_by, "sort_dir": "desc"})
+    assert response.status_code == 200, response.text
+    if sort_by == "install_end_date":
+        # scheduled FABs first, latest install first; unscheduled FABs sort last
+        assert [fab["id"] for fab in response.json()["data"]["data"]][:12] == [1107, 1007, 907, 807, 707, 607, 507, 407, 307, 207, 107, 7]

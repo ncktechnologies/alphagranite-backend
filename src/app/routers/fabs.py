@@ -1229,6 +1229,8 @@ async def get_fabs(
     date_filter: Optional[str] = Query(None, description="Predefined date filter: today, this_week, last_week, this_month, last_month, next_week, next_month"),
     install_status: Optional[str] = Query(None, description="Filter install completion status: complete or incomplete"),
     installer_id: Optional[int] = Query(None, gt=0, description="Filter by assigned installer or crew user ID"),
+    install_date_start: Optional[date] = Query(None, description="Filter FABs whose scheduled install (end date of the latest install schedule) is on or after this date (YYYY-MM-DD)"),
+    install_date_end: Optional[date] = Query(None, description="Filter FABs whose scheduled install (end date of the latest install schedule) is on or before this date (YYYY-MM-DD)"),
     shop_date_start: Optional[date] = Query(None, description="Filter by shop_date_schedule on or after this date (YYYY-MM-DD)"),
     shop_date_end: Optional[date] = Query(None, description="Filter by shop_date_schedule on or before this date (YYYY-MM-DD)"),
     template_completed_start: Optional[date] = Query(None, description="Filter by template_completed_date on or after this date (YYYY-MM-DD)"),
@@ -1243,7 +1245,7 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
     sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
@@ -1304,6 +1306,7 @@ async def get_fabs(
 
     installer_assignment_filter = _installer_assignment_filter(installer_id) if installer_id is not None else None
     install_status_condition = _install_status_filter(normalized_install_status) if normalized_install_status else None
+    install_date_conditions = _install_end_date_conditions(install_date_start, install_date_end)
 
     if current_stage == "cut_list":
         await _transition_completed_cutlist_fabs_to_shop(db, current_user.id)
@@ -1359,6 +1362,8 @@ async def get_fabs(
         query = query.where(installer_assignment_filter)
     if install_status_condition is not None:
         query = query.where(install_status_condition)
+    if install_date_conditions:
+        query = query.where(*install_date_conditions)
 
     # install_completion: restrict installers to their scheduling assignments and requested date
     _installer_scheduling_filter = None
@@ -1461,6 +1466,8 @@ async def get_fabs(
         count_query = count_query.where(installer_assignment_filter)
     if install_status_condition is not None:
         count_query = count_query.where(install_status_condition)
+    if install_date_conditions:
+        count_query = count_query.where(*install_date_conditions)
 
     # Apply stage-specific date filtering to count
     if current_stage:
@@ -1564,6 +1571,8 @@ async def get_fabs(
             stage_totals_query = stage_totals_query.where(installer_assignment_filter)
         if install_status_condition is not None:
             stage_totals_query = stage_totals_query.where(install_status_condition)
+        if install_date_conditions:
+            stage_totals_query = stage_totals_query.where(*install_date_conditions)
 
         # Apply stage-specific date filters (same as count_query)
         if current_stage == "pre_draft_review":
@@ -4461,6 +4470,29 @@ def _latest_install_scheduled_date_expr():
         .scalar_subquery()
     )
 
+def _latest_install_end_date_expr():
+    """End date of the FAB's latest install schedule (the INSTALL DATE Job Status shows)."""
+    return (
+        select(InstallScheduling.scheduled_end_date)
+        .where(InstallScheduling.fab_id == Fab.id)
+        .order_by(InstallScheduling.id.desc())
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
+def _install_end_date_conditions(start: Optional[date], end: Optional[date]) -> list:
+    """Filters on the scheduled install end date; FABs with no install schedule never match."""
+    conditions = []
+    if start or end:
+        install_end = sa.cast(_latest_install_end_date_expr(), sa.Date)
+        if start:
+            conditions.append(install_end >= start)
+        if end:
+            conditions.append(install_end <= end)
+    return conditions
+
+
 def _sct_submitted_date_expr():
     """When the FAB last reached SCT: its draft, or a later completed revision."""
     revision_submitted = (
@@ -4519,6 +4551,10 @@ FAB_SORT_COLUMNS = {
     # Ascending lists active FABs first, as the ON HOLD column does on screen.
     "on_hold": SortColumn(sa.case((Fab.status_id == 0, 1), else_=0)),
     "install_date": SortColumn(_latest_install_scheduled_date_expr()),
+    "install_end_date": SortColumn(_latest_install_end_date_expr()),
+    "cost_of_stone": SortColumn(Fab.cost_of_stone),
+    "revised": SortColumn(Fab.revised),
+    "slabsmith_completed_date": SortColumn(Fab.slabsmith_completed_date),
     "created_at": SortColumn(Fab.created_at),
     "updated_at": SortColumn(Fab.updated_at),
     "template_completed_date": SortColumn(Fab.template_completed_date),

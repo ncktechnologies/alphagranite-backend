@@ -194,9 +194,9 @@ def test_view_all_fabs_columns_read_as_the_table_shows_them():
 def test_blank_values_and_on_hold():
     row = {"id": 7, "fab_type": None, "status_id": 0, "current_stage": None, "total_sqft": None, "job_details": None}
     cells, _ = _cells(
-        "view_all_fabs", "fab_type,job_no,fab_info,total_sq_ft,percent_complete,sct_completed,current_stage,on_hold", row
+        "view_all_fabs", "fab_type,job_no,fab_info,no_of_pieces,total_sq_ft,percent_complete,sct_completed,current_stage,on_hold", row
     )
-    assert cells == ["", "", "", "", "-", "-", "-", "On Hold"]
+    assert cells == ["", "", "", "-", "", "-", "-", "-", "On Hold"]
 
 
 def test_current_stage_shows_the_shop_stage_and_install_complete():
@@ -240,3 +240,70 @@ def test_an_unknown_list_is_refused():
     with pytest.raises(ValueError, match="Unknown list"):
         export.fab_export_list("nope")
     assert export.fab_export_list(None).filename == "fabs"
+
+
+# ---------- Job Status ----------
+
+JOB_STATUS_COLUMNS = (
+    "fab_type,fab_id,job_no,fab_info,sales_person_name,pieces,total_sq_ft,revenue,cost_of_stone,template,"
+    "pre_draft_review,draft,sct,been_revised,slabsmith,final_programming,shop_date,est_completion_date,"
+    "percent_complete,shop_completion_date,install_date,install_confirmed,installed"
+)
+
+
+class _InstallDetails:
+    """Stands in for the InstallSchedulingResponse model the list attaches."""
+
+    def __init__(self, **values):
+        self._values = values
+
+    def model_dump(self):
+        return dict(self._values)
+
+
+def test_job_status_columns_read_as_the_table_shows_them():
+    from datetime import datetime
+
+    row = {
+        **FAB,
+        "template_needed": True, "template_completed_date": "2026-01-03T10:00:00",
+        "drafting_needed": False, "predraft_completed_date": "2026-01-04T10:00:00",
+        "sct_needed": True, "sct_completed_date": None,
+        "revised": True, "slab_smith_used": False, "slab_smith_ag_needed": True, "slabsmith_completed_date": None,
+        "final_programming_needed": True, "final_programming_completed_date": "2026-01-09T08:00:00",
+        "shop_date_schedule": "2026-01-12T00:00:00", "estimated_completion_date": None,
+        "shop_est_completion_date": "2026-01-20", "cost_of_stone": None, "install_confirm": True,
+        "install_details": _InstallDetails(scheduled_end_date=datetime(2026, 2, 11, 16, 0), is_completed=False),
+    }
+    cells, skipped = _cells("job_status", JOB_STATUS_COLUMNS, row)
+    assert skipped == []
+    assert cells == [
+        "STANDARD", "15961", "21076-A", "Smith Homes - Smith Kitchen - Kitchen | Quartz - Calacatta - 3cm - Eased",
+        "Anna Sales", "3", "42.00", "1250.50", "\u2014",
+        "01/03/2026",   # template done
+        "Not Needed",   # pre-draft review follows "drafting needed"
+        "Not Needed",   # draft
+        "\u2014",       # SCT needed, not done yet
+        "Yes",
+        "\u2014",       # SlabSmith needed, not done yet
+        "01/09/2026",
+        "01/12/2026",
+        "01/12/2026",   # no estimate yet: the shop date
+        "37.50%", "01/20/2026", "02/11/2026", "Yes", "No",
+    ]
+
+
+def test_job_status_blank_fab():
+    cells, _ = _cells("job_status", "fab_type,job_no,sales_person_name,pieces,total_sq_ft,revenue,slabsmith,install_date,installed", {"id": 1})
+    assert cells == ["N/A", "N/A", "\u2014", "\u2014", "0.00", "\u2014", "Not Needed", "\u2014", "No"]
+
+
+def test_install_date_filter_uses_the_latest_install_schedule_end_date():
+    from datetime import date
+
+    conditions = fabs._install_end_date_conditions(date(2026, 2, 1), date(2026, 2, 28))
+    assert len(conditions) == 2
+    sql = _sql(conditions[0])
+    assert "SELECT install_schedulings.scheduled_end_date" in sql or "scheduled_end_date" in sql
+    assert "ORDER BY" in sql and "DESC LIMIT" in sql and "AS DATE) >=" in sql
+    assert fabs._install_end_date_conditions(None, None) == []

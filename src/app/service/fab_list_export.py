@@ -41,7 +41,7 @@ def stage_label(stage: Optional[str]) -> str:
     return _SLABSMITH.sub("SlabSmith", words)
 
 
-def display_date(value: Any) -> str:
+def display_date(value: Any, date_format: str = "%b %d, %Y") -> str:
     """A date as the tables show it ("Jan 05, 2026"); blank when there is none."""
     if value in (None, ""):
         return ""
@@ -55,7 +55,7 @@ def display_date(value: Any) -> str:
             value = value.astimezone(APP_TZ)
         value = value.date()
     if isinstance(value, date):
-        return value.strftime("%b %d, %Y")
+        return value.strftime(date_format)
     return str(value)
 
 
@@ -77,7 +77,13 @@ def _job(row: FabRow) -> Mapping[str, Any]:
 
 
 def _install(row: FabRow) -> Mapping[str, Any]:
-    return row.get("install_details") or {}
+    """The FAB's latest install schedule; the list attaches it as a response model, not a dict."""
+    details = row.get("install_details")
+    if details is None:
+        return {}
+    if isinstance(details, Mapping):
+        return details
+    return details.model_dump() if hasattr(details, "model_dump") else vars(details)
 
 
 def fab_info(row: FabRow) -> str:
@@ -149,7 +155,7 @@ FAB_EXPORT_COLUMNS: dict[str, ExportColumn] = {
     "job_name": ExportColumn("JOB NAME", lambda row: _text(_job(row).get("name"))),
     "acct_name": ExportColumn("ACCT NAME", _field("account_name")),
     "fab_info": ExportColumn("FAB INFO", fab_info),
-    "no_of_pieces": ExportColumn("NO. OF PIECES", _field("no_of_pieces", _number)),
+    "no_of_pieces": ExportColumn("NO. OF PIECES", lambda row: _number(row.get("no_of_pieces") or None) or "-"),
     "total_sq_ft": ExportColumn("TOTAL SQ FT", _field("total_sqft", _number)),
     "sales_person_name": ExportColumn("SALES PERSON", _field("sales_person_name")),
     "templater": ExportColumn("TEMPLATER", _field("technician_name")),
@@ -211,6 +217,92 @@ FAB_EXPORT_LISTS: dict[str, FabExportList] = {
         },
     ),
 }
+
+
+# ---- Job Status (web: pages/jobs/roles/report/JobStatus.tsx) ----
+
+_NO_VALUE = "\u2014"  # the dash Job Status shows for "nothing"
+
+
+def _short_date(value: Any) -> str:
+    return display_date(value, "%m/%d/%Y") or _NO_VALUE
+
+
+def _money(value: Any) -> str:
+    return _NO_VALUE if value in (None, "") else f"{float(value):.2f}"
+
+
+def _stage_cell(date_field: str, needed: Callable[[FabRow], bool]) -> Callable[[FabRow], str]:
+    """A stage column: "Not Needed", the date the stage was completed, or a dash while it is open."""
+
+    def value(row: FabRow) -> str:
+        if not needed(row):
+            return "Not Needed"
+        return _short_date(row.get(date_field))
+
+    return value
+
+
+def _unless_false(name: str) -> Callable[[FabRow], bool]:
+    return lambda row: row.get(name) is not False
+
+
+def _job_status_fab_info(row: FabRow) -> str:
+    job = [row.get("account_name"), _job(row).get("name"), row.get("input_area")]
+    stone = [row.get("stone_type_name"), row.get("stone_color_name"), row.get("stone_thickness_value"), row.get("edge_name")]
+    lines = [" - ".join(str(part) for part in parts if part) for parts in (job, stone)]
+    return " | ".join(line for line in lines if line)
+
+
+def _slabsmith_needed(row: FabRow) -> bool:
+    return any(row.get(name) is True for name in ("slab_smith_used", "slab_smith_ag_needed", "slab_smith_cust_needed"))
+
+
+JOB_STATUS_COLUMNS: dict[str, ExportColumn] = {
+    "fab_type": ExportColumn("FAB TYPE", lambda row: (row.get("fab_type") or "N/A").upper()),
+    "job_no": ExportColumn("JOB #", lambda row: _job(row).get("job_number") or "N/A"),
+    "fab_info": ExportColumn("FAB INFO", _job_status_fab_info),
+    "sales_person_name": ExportColumn("SALES PERSON", lambda row: row.get("sales_person_name") or _NO_VALUE),
+    "pieces": ExportColumn("# OF PIECES", lambda row: _number(row.get("no_of_pieces") or None) or _NO_VALUE),
+    "total_sq_ft": ExportColumn("TOTAL SQ FT", lambda row: f"{float(row.get('total_sqft') or 0):.2f}"),
+    "revenue": ExportColumn("REVENUE", lambda row: _money(row.get("revenue"))),
+    "cost_of_stone": ExportColumn("COST OF STONE", lambda row: _money(row.get("cost_of_stone"))),
+    "template": ExportColumn("TEMPLATE", _stage_cell("template_completed_date", _unless_false("template_needed"))),
+    "pre_draft_review": ExportColumn(
+        "PRE-DRAFT REVIEW", _stage_cell("predraft_completed_date", _unless_false("drafting_needed"))
+    ),
+    "draft": ExportColumn("DRAFT", _stage_cell("draft_completed_date", _unless_false("drafting_needed"))),
+    "sct": ExportColumn("SCT", _stage_cell("sct_completed_date", _unless_false("sct_needed"))),
+    "been_revised": ExportColumn("BEEN REVISED", lambda row: _yes_no(row.get("revised") is True)),
+    "slabsmith": ExportColumn("SLABSMITH COMPLETED", _stage_cell("slabsmith_completed_date", _slabsmith_needed)),
+    "final_programming": ExportColumn(
+        "FINAL PROGRAMMING",
+        _stage_cell("final_programming_completed_date", _unless_false("final_programming_needed")),
+    ),
+    "shop_date": ExportColumn("SHOP DATE", lambda row: _short_date(row.get("shop_date_schedule"))),
+    "est_completion_date": ExportColumn(
+        "EST. COMPLETION DATE",
+        lambda row: _short_date(row.get("estimated_completion_date") or row.get("shop_date_schedule")),
+    ),
+    "percent_complete": ExportColumn(
+        "% COMPLETE", lambda row: f"{float(row.get('percentage_completion') or 0):.2f}%"
+    ),
+    "shop_completion_date": ExportColumn(
+        "SHOP COMPLETION DATE", lambda row: _short_date(row.get("shop_est_completion_date"))
+    ),
+    "install_date": ExportColumn("INSTALL DATE", lambda row: _short_date(_install(row).get("scheduled_end_date"))),
+    "install_confirmed": ExportColumn("INSTALL CONFIRMED", lambda row: _yes_no(row.get("install_confirm") is True)),
+    "installed": ExportColumn("INSTALLED", lambda row: _yes_no(_install(row).get("is_completed") is True)),
+}
+
+FAB_EXPORT_LISTS["job_status"] = FabExportList(
+    "job-status",
+    ("fab_type", "fab_id", "job_no", "fab_info", "sales_person_name", "pieces", "total_sq_ft", "revenue",
+     "cost_of_stone", "template", "pre_draft_review", "draft", "sct", "been_revised", "slabsmith",
+     "final_programming", "shop_date", "est_completion_date", "percent_complete", "shop_completion_date",
+     "install_date", "install_confirmed", "installed"),
+    JOB_STATUS_COLUMNS,
+)
 
 
 def fab_export_list(list_key: Optional[str]) -> FabExportList:
