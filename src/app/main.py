@@ -104,6 +104,9 @@ cors_origins = ["*"] if cors_origins_str.strip() == "*" else _parse_csv_env(cors
 cors_methods = _parse_csv_env(os.getenv("CORS_ALLOW_METHODS", "GET,POST,PUT,DELETE,OPTIONS,PATCH"))
 cors_headers = _parse_csv_env(os.getenv("CORS_ALLOW_HEADERS", "*"))
 cors_expose_headers = _parse_csv_env(os.getenv("CORS_EXPOSE_HEADERS", "Content-Disposition"))
+# The "All pages" export names any column it had to leave out in this header; the web app reads it.
+if "X-Export-Skipped-Columns" not in cors_expose_headers:
+    cors_expose_headers.append("X-Export-Skipped-Columns")
 cors_credentials = os.getenv("CORS_ALLOW_CREDENTIALS", "true").lower() == "true"
 
 # If using wildcard origins, credentials must be False
