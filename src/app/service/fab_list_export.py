@@ -12,6 +12,7 @@ file and reported back to the web, which tells the user; it is never guessed.
 """
 import re
 from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from src.app.utils.csv_export import ExportColumn
@@ -491,6 +492,70 @@ FAB_EXPORT_LISTS["install_scheduled"] = FabExportList(
         "install_completed": ExportColumn(
             "INSTALL COMPLETED", lambda row: _yes_no_or_dash(_nested(row, "install_details", "is_completed"))
         ),
+    },
+)
+
+
+# ---- Cut List (web: pages/jobs/roles/production-coordinator/CutListTableWithCalculations.tsx) ----
+
+def _grouped(value: Any, decimals: int = 2, most: Optional[int] = None) -> str:
+    """"1,234.50": thousands separators and ``decimals`` places (up to ``most`` when the value has more)."""
+    # Half rounds up, as the browser's number formatting does (0.125 -> "0.13").
+    places = Decimal(1).scaleb(-(most or decimals))
+    text = f"{Decimal(str(value or 0)).quantize(places, rounding=ROUND_HALF_UP):,}"
+    while most and "." in text and len(text.split(".")[1]) > decimals and text.endswith("0"):
+        text = text[:-1]
+    return text
+
+
+def _dollars(value: Any) -> str:
+    return f"${_grouped(value, 2, 3)}"
+
+
+def _measure(field: str, decimals: int = 2) -> Callable[[FabRow], str]:
+    return lambda row: _grouped(row.get(field), decimals)
+
+
+def _cut_list_fab_info(row: FabRow) -> str:
+    account = row.get("account_name") or _job(row).get("account_id")
+    return fab_info({**row, "account_name": account})
+
+
+def _cut_list_note(row: FabRow) -> str:
+    notes = row.get("fab_notes")
+    for note in notes if isinstance(notes, list) else []:
+        if isinstance(note, Mapping) and note.get("stage") == "cut_list":
+            return f"{note.get('note')} (by {note.get('created_by_name') or 'Unknown'})"
+    return "No notes"
+
+
+FAB_EXPORT_LISTS["cut_list"] = FabExportList(
+    "cut-list",
+    ("on_hold", "fab_type", "fab_id", "job_name", "job_no", "fab_info", "fp_completed", "shop_ready", "no_of_pcs",
+     "total_sq_ft", "wl_ln_ft", "wj_miter_lnft", "edging_ln_ft", "cnc_ln_ft", "milter_ln_ft", "saw_cut_lnft",
+     "saw_miter_lnft", "cost_of_stone", "revenue", "gp", "sales_person", "fab_notes"),
+    {
+        "fab_info": ExportColumn("FAB INFO", _cut_list_fab_info),
+        "fp_completed": ExportColumn(
+            "FP COMPLETED DATE",
+            lambda row: display_date(row.get("final_programming_completed_date")) or "Not Completed",
+        ),
+        "shop_ready": ExportColumn("SHOP READY", lambda row: "Yes" if row.get("cutlist_complete") else "-"),
+        "no_of_pcs": ExportColumn("NO OF PCS", _measure("no_of_pieces", 0)),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", _measure("total_sqft")),
+        "wl_ln_ft": ExportColumn("CUT WJ:LIN FT", _measure("wj_linft")),
+        "wj_miter_lnft": ExportColumn("WJ MITER:LIN FT", _measure("wj_miter_lnft")),
+        "edging_ln_ft": ExportColumn("EDGING: LIN FT", _measure("edging_linft")),
+        "cnc_ln_ft": ExportColumn("CNC: LIN FT", _measure("cnc_linft")),
+        "milter_ln_ft": ExportColumn("MITER:LIN FT", _measure("miter_linft")),
+        "saw_cut_lnft": ExportColumn("CUT SAW:LIN FT", _measure("saw_cut_lnft")),
+        "saw_miter_lnft": ExportColumn("SAW MITER:LIN FT", _measure("saw_miter_lnft")),
+        "cost_of_stone": ExportColumn("COST OF STONE", lambda row: _dollars(row.get("cost_of_stone"))),
+        "revenue": ExportColumn("REVENUE", lambda row: _dollars(row.get("revenue"))),
+        # A FAB with no gross profit (none, or zero) leaves the cell empty.
+        "gp": ExportColumn("GP", lambda row: f"${_grouped(row.get('gp'))}" if row.get("gp") else ""),
+        "sales_person": ExportColumn("SALES PERSON", lambda row: row.get("sales_person_name") or "N/A"),
+        "fab_notes": ExportColumn("Cut List Notes", _cut_list_note),
     },
 )
 

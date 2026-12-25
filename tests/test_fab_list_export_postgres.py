@@ -316,6 +316,7 @@ async def test_stage_widget_export_matches_the_stage_list_in_its_own_order(api):
     ("sct", "sales_ct"),
     ("templating", "drafting"),
     ("install_scheduled", "sales_ct"),
+    ("cut_list", "sales_ct"),
 ])
 async def test_each_widget_exports_all_its_columns_for_every_fab_of_the_stage(api, list_key, stage):
     from src.app.service.fab_list_export import FAB_EXPORT_LISTS
@@ -350,5 +351,12 @@ async def test_drafting_sorts_by_the_job_project_value(api):
     response = await api.get("/api/v1/fabs", params={
         "skip": 0, "limit": 5, "current_stage": "drafting", "sort_by": "job_project_value", "sort_dir": "desc",
     })
+    assert response.status_code == 200, response.text
+    assert len(response.json()["data"]["data"]) == 5
+
+
+@pytest.mark.parametrize("sort_by", ["gp", "wj_linft", "saw_miter_lnft"])
+async def test_cut_list_sort_columns_run(api, sort_by):
+    response = await api.get("/api/v1/fabs", params={"skip": 0, "limit": 5, "sort_by": sort_by, "sort_dir": "desc"})
     assert response.status_code == 200, response.text
     assert len(response.json()["data"]["data"]) == 5

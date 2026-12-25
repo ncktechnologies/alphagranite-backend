@@ -1245,7 +1245,7 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
     sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
@@ -4566,6 +4566,17 @@ FAB_SORT_COLUMNS = {
     "shop_date_schedule": SortColumn(Fab.shop_date_schedule),
     "final_programming_completed_date": SortColumn(Fab.final_programming_completed_date),
     "shop_est_completion_date": SortColumn(Fab.shop_est_completion_date),
+    # Gross profit as the list shows it (see _add_gp): revenue less cost of stone, or the stored value.
+    "gp": SortColumn(sa.case(
+        (sa.and_(Fab.revenue.is_(None), Fab.cost_of_stone.is_(None)), Fab.gp),
+        else_=func.coalesce(Fab.revenue, 0) - func.coalesce(Fab.cost_of_stone, 0),
+    )),
+    # Cut List measurements: a FAB without one shows as 0, so it sorts as 0.
+    **{
+        name: SortColumn(func.coalesce(getattr(Fab, name), 0))
+        for name in ("wj_linft", "wj_miter_lnft", "edging_linft", "cnc_linft", "miter_linft",
+                     "saw_cut_lnft", "saw_miter_lnft")
+    },
 }
 
 
