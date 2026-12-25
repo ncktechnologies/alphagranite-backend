@@ -10,6 +10,7 @@ from sqlalchemy import func
 from fastapi import HTTPException
 
 from src.app.database.business_job import BusinessJob
+from src.app.utils.list_query import SortColumn, order_by_for
 from src.app.database.account import Account
 from src.app.database.user import User
 from src.app.interface.business_schemas import JobCreate, JobUpdate
@@ -256,9 +257,14 @@ async def get_jobs(
     is_invoiced: Optional[bool] = None,
     account_name: Optional[str] = None,
     sales_person_id: Optional[int] = None,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = None,
 ) -> tuple[List[dict], int]:
     """
     Get list of jobs with optional filtering and pagination.
+
+    ``sort_by`` (one of JOB_SORT_COLUMNS) with ``sort_dir`` sorts every matching job,
+    not just the page; without it the newest job comes first as before.
     
     Args:
         db: Database session
@@ -276,18 +282,11 @@ async def get_jobs(
     Returns:
         Tuple of (jobs list with account details, total count)
     """
-    query = select(
-        BusinessJob,
-        Account.name.label("account_name"),
-        Account.account_number.label("account_number"),
-        Account.contact_person.label("account_contact_person"),
-        Account.email.label("account_email"),
-        Account.phone.label("account_phone"),
-        User.first_name.label("sales_first_name"),
-        User.last_name.label("sales_last_name")
-    ).outerjoin(Account, BusinessJob.account_id == Account.id)\
-     .outerjoin(User, BusinessJob.sales_person_id == User.id)
-    
+    # Refuse an unknown sort before running anything.
+    ordering = _job_list_order_by(sort_by, sort_dir, is_invoiced)
+
+    query = _job_list_select()
+
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
         sales_person_id=sales_person_id,
@@ -306,21 +305,98 @@ async def get_jobs(
     total = total_result.scalar() or 0
 
     # Apply ordering and pagination
-    if is_invoiced is True:
-        query = query.order_by(BusinessJob.invoiced_at.desc(), BusinessJob.created_at.desc())
-    else:
-        query = query.order_by(BusinessJob.created_at.desc())
+    query = query.order_by(*ordering).offset(skip).limit(limit)
 
-    query = query.offset(skip).limit(limit)
-    
     result = await db.execute(query)
-    rows = result.all()
-    
-    jobs_list = []
-    for row in rows:
+    return [_job_list_row_to_dict(row) for row in result.all()], total
+
+
+# Columns Manage Jobs can be sorted by (sort_by=<key>&sort_dir=asc|desc), keyed by the
+# table's column ids. The sort covers every job matching the filters.
+JOB_SORT_COLUMNS = {
+    "account_name": SortColumn(func.lower(Account.name)),
+    "name": SortColumn(func.lower(BusinessJob.name)),
+    # job_number is text; length first keeps numeric job numbers in numeric order.
+    "job_number": SortColumn(func.length(BusinessJob.job_number), BusinessJob.job_number),
+    "project_value": SortColumn(BusinessJob.project_value),
+    "sq_ft": SortColumn(BusinessJob.sq_ft),
+    "created_at": SortColumn(BusinessJob.created_at),
+    "sales_person_name": SortColumn(func.lower(User.first_name), func.lower(User.last_name)),
+    "status": SortColumn(BusinessJob.status_id),
+    "need_to_invoice": SortColumn(BusinessJob.need_to_invoice),
+    "invoiced_at": SortColumn(BusinessJob.invoiced_at),
+    "description": SortColumn(func.lower(BusinessJob.description)),
+    "priority": SortColumn(func.lower(BusinessJob.priority)),
+    "due_date": SortColumn(BusinessJob.due_date),
+}
+
+
+def _job_list_order_by(sort_by: Optional[str], sort_dir: Optional[str], is_invoiced: Optional[bool]) -> list:
+    """ORDER BY for the jobs list: the requested column, else newest first (as before).
+    Both end on the job id so paging never repeats or drops a job."""
+    requested = order_by_for(JOB_SORT_COLUMNS, sort_by, sort_dir, BusinessJob.id)
+    if requested is not None:
+        return requested
+    if is_invoiced is True:
+        return [BusinessJob.invoiced_at.desc(), BusinessJob.created_at.desc(), BusinessJob.id.desc()]
+    return [BusinessJob.created_at.desc(), BusinessJob.id.desc()]
+
+
+def _job_list_select():
+    """Jobs with their account and sales person, without filters."""
+    return select(
+        BusinessJob,
+        Account.name.label("account_name"),
+        Account.account_number.label("account_number"),
+        Account.contact_person.label("account_contact_person"),
+        Account.email.label("account_email"),
+        Account.phone.label("account_phone"),
+        User.first_name.label("sales_first_name"),
+        User.last_name.label("sales_last_name")
+    ).outerjoin(Account, BusinessJob.account_id == Account.id)\
+     .outerjoin(User, BusinessJob.sales_person_id == User.id)
+
+
+async def get_job_ids(
+    db: AsyncSession,
+    account_id: Optional[int] = None,
+    status_id: Optional[int] = None,
+    priority: Optional[str] = None,
+    need_to_invoice: Optional[bool] = None,
+    search: Optional[str] = None,
+    is_invoiced: Optional[bool] = None,
+    account_name: Optional[str] = None,
+    sales_person_id: Optional[int] = None,
+    sort_by: Optional[str] = None,
+    sort_dir: Optional[str] = None,
+) -> List[int]:
+    """IDs of every job matching the list filters, in list order (used by the CSV export)."""
+    query = select(BusinessJob.id).select_from(BusinessJob)\
+        .outerjoin(Account, BusinessJob.account_id == Account.id)\
+        .outerjoin(User, BusinessJob.sales_person_id == User.id)
+    conditions = _job_filter_conditions(
+        account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
+        sales_person_id=sales_person_id,
+    )
+    if conditions:
+        query = query.where(*conditions)
+    query = query.order_by(*_job_list_order_by(sort_by, sort_dir, is_invoiced))
+    return list((await db.execute(query)).scalars().all())
+
+
+async def get_jobs_by_ids(db: AsyncSession, job_ids: List[int]) -> List[dict]:
+    """The list rows for ``job_ids``, in that order."""
+    if not job_ids:
+        return []
+    rows = (await db.execute(_job_list_select().where(BusinessJob.id.in_(job_ids)))).all()
+    by_id = {row[0].id: _job_list_row_to_dict(row) for row in rows}
+    return [by_id[job_id] for job_id in job_ids if job_id in by_id]
+
+
+def _job_list_row_to_dict(row) -> dict:
         job = row[0]
         sales_person_name = f"{row[6]} {row[7]}" if row[6] and row[7] else None
-        jobs_list.append({
+        return ({
             "id": job.id,
             "name": job.name,
             "job_number": job.job_number,
@@ -347,8 +423,6 @@ async def get_jobs(
             "invoice_note": job.invoice_note,
             "invoiced_at": job.invoiced_at.isoformat() if job.invoiced_at else None
         })
-    
-    return jobs_list, total
 
 async def get_job_by_id(
     db: AsyncSession,

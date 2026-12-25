@@ -9,6 +9,7 @@ from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from fastapi.responses import FileResponse
 import mimetypes
+import json
 import logging
 from pydantic import BaseModel, Field
 
@@ -31,6 +32,14 @@ from src.app.utils.config import get_settings
 from src.app.utils.helpers import call_service
 from src.app.utils.permissions import PermissionChecker
 from src.app.database.job_note import JobNote
+from src.app.database.status import Status
+from src.app.service.job_list_export import (
+    JOB_EXPORT_DEFAULT_COLUMNS, JOB_EXPORT_FILENAME, job_export_columns,
+)
+from src.app.utils.csv_export import (
+    EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
+    resolve_export_columns, stream_csv,
+)
 
 router = APIRouter()
 
@@ -156,61 +165,18 @@ async def get_jobs(
     account_name: Optional[str] = Query(None, description="Search by account name"),
     sales_person_id: Optional[int] = Query(None, description="Filter by the job's sales person (user ID)"),
     include_notes: bool = Query(False, description="Include job notes in response"),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list by a column: account_name, name, job_number, project_value, sq_ft, created_at, sales_person_name, status, need_to_invoice, invoiced_at, description, priority, due_date. Without it the newest job comes first."),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with sort_by"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every job matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
+    status_labels: Optional[str] = Query(None, description="With format=csv: JSON object naming each status id as the table shows it, e.g. {\"1\": \"Active\"}"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(PermissionChecker("jobs", "read"))
 ):
     """Get list of jobs with optional filtering and pagination metadata"""
-    jobs, total = await job_crud.get_jobs(
-        db,
-        skip,
-        limit,
-        account_id,
-        status_id,
-        priority,
-        need_to_invoice,
-        search,
-        is_invoiced,
-        account_name=account_name,
-        sales_person_id=sales_person_id,
-    )
-    
-    # If include_notes is True, fetch notes for each job
-    if include_notes:
-        job_ids = [job.get("id") for job in jobs if job.get("id") is not None]
-        
-        # Fetch all notes for these jobs in one query
-        notes_query = select(
-            JobNote,
-            User.first_name.label("creator_first_name"),
-            User.last_name.label("creator_last_name")
-        ).where(JobNote.job_id.in_(job_ids)).join(User, JobNote.created_by == User.id, isouter=True)
-        
-        notes_query = notes_query.order_by(JobNote.job_id, JobNote.created_at.desc())
-        
-        notes_result = await db.execute(notes_query)
-        notes_rows = notes_result.all()
-        
-        # Group notes by job_id
-        notes_by_job = {}
-        for row in notes_rows:
-            note = row[0]
-            if note.job_id not in notes_by_job:
-                notes_by_job[note.job_id] = []
-            
-            notes_by_job[note.job_id].append({
-                "id": note.id,
-                "note": note.note,
-                "created_by": note.created_by,
-                "creator_name": f"{row[1]} {row[2]}" if row[1] else None,
-                "created_at": note.created_at.isoformat() if note.created_at else None
-            })
-        
-        # Attach notes to jobs
-        for job in jobs:
-            job["notes"] = notes_by_job.get(job.get("id"), [])
-    
-    project_value_total = await job_crud.get_jobs_project_value_total(
-        db,
+    filters = dict(
         account_id=account_id,
         status_id=status_id,
         priority=priority,
@@ -220,6 +186,20 @@ async def get_jobs(
         account_name=account_name,
         sales_person_id=sales_person_id,
     )
+
+    export = export_mode(export_format, scope)
+    if export:
+        return await _export_jobs(
+            db, export, skip, limit, filters, sort_by, sort_dir, columns, headers, status_labels,
+        )
+
+    jobs, total = await job_crud.get_jobs(db, skip, limit, **filters, sort_by=sort_by, sort_dir=sort_dir)
+
+    # If include_notes is True, fetch notes for each job
+    if include_notes:
+        await _attach_job_notes(db, jobs)
+
+    project_value_total = await job_crud.get_jobs_project_value_total(db, **filters)
 
     page = (skip // limit) + 1 if limit > 0 else 1
     response_data = {
@@ -232,6 +212,96 @@ async def get_jobs(
     }
 
     return success_response(response_data, "Jobs retrieved successfully")
+
+
+async def _attach_job_notes(db: AsyncSession, jobs: List[dict]) -> None:
+    """Add each job's notes (newest first) under "notes"."""
+    job_ids = [job.get("id") for job in jobs if job.get("id") is not None]
+    
+    # Fetch all notes for these jobs in one query
+    notes_query = select(
+        JobNote,
+        User.first_name.label("creator_first_name"),
+        User.last_name.label("creator_last_name")
+    ).where(JobNote.job_id.in_(job_ids)).join(User, JobNote.created_by == User.id, isouter=True)
+    
+    notes_query = notes_query.order_by(JobNote.job_id, JobNote.created_at.desc())
+    
+    notes_result = await db.execute(notes_query)
+    notes_rows = notes_result.all()
+    
+    # Group notes by job_id
+    notes_by_job = {}
+    for row in notes_rows:
+        note = row[0]
+        if note.job_id not in notes_by_job:
+            notes_by_job[note.job_id] = []
+        
+        notes_by_job[note.job_id].append({
+            "id": note.id,
+            "note": note.note,
+            "created_by": note.created_by,
+            "creator_name": f"{row[1]} {row[2]}" if row[1] else None,
+            "created_at": note.created_at.isoformat() if note.created_at else None
+        })
+    
+    # Attach notes to jobs
+    for job in jobs:
+        job["notes"] = notes_by_job.get(job.get("id"), [])
+
+
+def _status_labels_from(raw: Optional[str]) -> dict[int, str]:
+    """The web's own names for each status id ({"1": "Active"}); 400 when it is not that shape."""
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+        return {int(key): str(value) for key, value in parsed.items()}
+    except (ValueError, TypeError, AttributeError):
+        raise HTTPException(status_code=400, detail="status_labels must be a JSON object of status id to name")
+
+
+async def _export_jobs(
+    db: AsyncSession, export: str, skip: int, limit: int, filters: dict,
+    sort_by: Optional[str], sort_dir: Optional[str],
+    columns: Optional[str], headers: Optional[str], status_labels: Optional[str],
+):
+    """The jobs list as a CSV file: the requested page, or every job matching the filters."""
+    labels = _status_labels_from(status_labels)
+    catalogue = job_export_columns(labels)
+    export_columns, skipped = resolve_export_columns(catalogue, JOB_EXPORT_DEFAULT_COLUMNS, columns, headers)
+    # Refuse an unknown sort before running anything.
+    job_crud._job_list_order_by(sort_by, sort_dir, filters.get("is_invoiced"))
+
+    # Status names from the database, unless the table sent the names it shows.
+    stored = (await db.execute(select(Status.value_id, Status.name))).all()
+    for value_id, name in stored:
+        labels.setdefault(value_id, name)
+
+    if export == "page":
+        jobs, _ = await job_crud.get_jobs(db, skip, limit, **filters, sort_by=sort_by, sort_dir=sort_dir)
+        await _attach_job_notes(db, jobs)
+
+        async def one_page():
+            yield jobs
+
+        return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, one_page()), skipped, row_count=len(jobs))
+
+    job_ids = await job_crud.get_job_ids(db, **filters, sort_by=sort_by, sort_dir=sort_dir)
+    ensure_within_export_limit(len(job_ids))
+
+    async def batches():
+        # Runs while the file is being sent, a batch of jobs at a time.
+        try:
+            for start in range(0, len(job_ids), EXPORT_BATCH_SIZE):
+                jobs = await job_crud.get_jobs_by_ids(db, job_ids[start:start + EXPORT_BATCH_SIZE])
+                await _attach_job_notes(db, jobs)
+                yield jobs
+                db.expunge_all()
+        finally:
+            await db.close()
+
+    return csv_response(JOB_EXPORT_FILENAME, stream_csv(export_columns, batches()), skipped, row_count=len(job_ids))
 
 
 @router.get("/jobs/sales-persons", response_model=SuccessResponse[List[dict]])

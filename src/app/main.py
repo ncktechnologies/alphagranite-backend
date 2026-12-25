@@ -67,6 +67,7 @@ from src.app.routers import mcp
 from src.app.routers import reports
 from src.app.routers import report_corrections
 from src.app.routers import audit_trails
+from src.app.routers import preferences
 from src.app.service.monthly_end_of_month_status_report import start_monthly_status_report_scheduler
 from src.app.service.monthly_end_of_month_status_report import stop_monthly_status_report_scheduler
 from src.app.service.hcp_payroll_ingestion import start_hcp_payroll_scheduler
@@ -105,6 +106,10 @@ cors_origins = ["*"] if cors_origins_str.strip() == "*" else _parse_csv_env(cors
 cors_methods = _parse_csv_env(os.getenv("CORS_ALLOW_METHODS", "GET,POST,PUT,DELETE,OPTIONS,PATCH"))
 cors_headers = _parse_csv_env(os.getenv("CORS_ALLOW_HEADERS", "*"))
 cors_expose_headers = _parse_csv_env(os.getenv("CORS_EXPOSE_HEADERS", "Content-Disposition"))
+# The "All pages" export names any column it had to leave out in this header; the web app reads it.
+for export_header in ("X-Export-Skipped-Columns", "X-Export-Row-Count"):
+    if export_header not in cors_expose_headers:
+        cors_expose_headers.append(export_header)
 cors_credentials = os.getenv("CORS_ALLOW_CREDENTIALS", "true").lower() == "true"
 
 # If using wildcard origins, credentials must be False
@@ -321,6 +326,7 @@ app.include_router(reports.router, prefix="/api/v1", tags=["Reports"])
 app.include_router(report_corrections.router, prefix="/api/v1", tags=["Reports"])
 app.include_router(mcp.router, prefix="/api/v1", tags=["MCP"])
 app.include_router(audit_trails.router, prefix="/api/v1", tags=["Audit Trails"])
+app.include_router(preferences.router, prefix="/api/v1")
 
 
 
