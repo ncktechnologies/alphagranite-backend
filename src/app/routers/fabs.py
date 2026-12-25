@@ -43,6 +43,12 @@ from src.app.interface.business_schemas import (
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.utils.helpers import app_now, to_app_tz, app_today
+from src.app.utils.list_query import SortColumn, order_by_for
+from src.app.utils.csv_export import (
+    EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
+    resolve_export_columns, stream_csv,
+)
+from src.app.service.fab_list_export import fab_export_list
 from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
 from src.app.utils.permissions import PermissionChecker
@@ -1237,11 +1243,42 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[Literal["fab_id_desc", "job_number_desc", "on_hold_first", "on_hold_last"]] = Query(None, description="Override the stage ordering: 'fab_id_desc' (newest FABs first), 'job_number_desc', or 'on_hold_first'/'on_hold_last' (on-hold FABs grouped first or last)"),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
+    export_list: Optional[str] = Query(None, alias="list", description="With format=csv: which table is exporting (e.g. view_all_fabs), so each column reads as it does on that page"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     """Get list of fabs with optional filtering and pagination"""
+
+    # Latest templating record per FAB (used by the filters, the sort and the detail rows).
+    latest_templating = (
+        select(Templating)
+        .where(Templating.fab_id == Fab.id)
+        .order_by(Templating.id.desc())
+        .limit(1)
+        .lateral("latest_templating")
+    )
+
+    # Check the sort and export options before touching the database.
+    order_by, sort_joins = _fab_list_order_by(sort_by, sort_dir, latest_templating)
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_filename = "fabs"
+    if export:
+        try:
+            export_set = fab_export_list(export_list)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        export_filename = export_set.filename
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
 
     if status_id is None and status_slug:
         status_id = (await db.execute(
@@ -1282,20 +1319,13 @@ async def get_fabs(
     )
 
     if templating_fab_ids is not None and len(templating_fab_ids) == 0:
+        if export:
+            return csv_response(export_filename, stream_csv(export_columns, _no_export_batches()), skipped_columns)
         return {
             "success": True,
             "message": "FABs retrieved successfully",
             "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
         }
-
-    # Step 2: Build latest templating subquery
-    latest_templating = (
-        select(Templating)
-        .where(Templating.fab_id == Fab.id)
-        .order_by(Templating.id.desc())
-        .limit(1)
-        .lateral("latest_templating")
-    )
 
     # Step 3: Build main query
     # Build search filter based on type
@@ -1363,44 +1393,40 @@ async def get_fabs(
 
     # Step 4: Apply pagination and ordering
     needs_job_search = bool(search and (search_filter is None or type != "fab_id"))
+    needs_account_search = bool(search and type == "account_name")
+
+    if export == "all":
+        # Every FAB matching the filters, in the list's order: ids first, details a batch at a time.
+        ids_query = _fab_list_ids_query(
+            query, 0, None, current_stage, latest_templating,
+            needs_job_search, needs_account_search,
+            sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
+        )
+        matching = (await db.execute(
+            select(func.count()).select_from(ids_query.order_by(None).subquery())
+        )).scalar() or 0
+        ensure_within_export_limit(matching)
+        export_ids = list((await db.execute(ids_query)).scalars().all())
+        return csv_response(
+            export_filename,
+            stream_csv(export_columns, _fab_export_batches(db, export_ids, latest_templating)),
+            skipped_columns,
+        )
+
     query = _paginate_fab_list_query(
         query, skip, limit, current_stage, latest_templating,
-        needs_job_search, bool(search and type == "account_name"),
-        sort_by=sort_by,
+        needs_job_search, needs_account_search,
+        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
     )
 
     result = await db.execute(query)
     rows = result.all()
 
-    # Step 5: Convert rows to dictionaries
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    # Steps 5-6: Convert rows to dictionaries and batch load their related data
+    fabs = await _hydrate_fab_list_rows(db, rows)
 
-    # Step 6: Batch load related data
-    await _batch_load_fab_related_data(db, fabs)
-
-    # Step 6.1: Batch load plans and attach per FAB
-    fab_ids = [f["id"] for f in fabs]
-    plans_map = await get_plans_map_for_fabs(db, fab_ids)
-    for f in fabs:
-        plans = plans_map.get(f["id"], [])
-        f["plans"] = plans
-
-        # NEW computed fields
-        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
-        f["estimated_completion_date"] = estimated_completion_date
-        f["percentage_completion"] = percentage_completion
-        f["shop_current_stage"] = _get_shop_current_stage(plans)
-        f["needs_shop_est_date"] = _needs_shop_est_date(f, plans)
-
-    # Step 6.2: Batch load resurface scheduling and attach per FAB
-    resurface_scheduling_map = await _batch_load_resurface_scheduling_responses(db, fab_ids)
-    for f in fabs:
-        f["resurface_scheduling"] = resurface_scheduling_map.get(f["id"])
-
-    # Step 6.3: Batch load install scheduling and attach per FAB
-    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
-    for f in fabs:
-        f["install_details"] = install_scheduling_map.get(f["id"])
+    if export == "page":
+        return csv_response(export_filename, stream_csv(export_columns, _one_export_batch(fabs)), skipped_columns)
 
     # Step 7: Get total count with stage-specific date filtering
     count_query = select(func.count(Fab.id)).select_from(Fab)
@@ -4471,36 +4497,159 @@ SORT_ORDERS = {
 }
 
 
-def _paginate_fab_list_query(
-    query, skip: int, limit: int, current_stage: Optional[str], latest_templating,
+# Columns the FAB lists can be sorted by (sort_by=<key>&sort_dir=asc|desc). The sort runs
+# over every FAB matching the filters, so the order holds across all pages.
+FAB_SORT_COLUMNS = {
+    "fab_id": SortColumn(Fab.id),
+    "fab_type": SortColumn(func.lower(Fab.fab_type)),
+    # job_number is text; length first keeps numeric job numbers in numeric order.
+    "job_no": SortColumn(func.length(BusinessJob.job_number), BusinessJob.job_number, joins=("job",)),
+    "job_name": SortColumn(func.lower(BusinessJob.name), joins=("job",)),
+    "acct_name": SortColumn(func.lower(Account.name), joins=("job", "account")),
+    "sales_person_name": SortColumn(
+        func.lower(User.first_name), func.lower(User.last_name), joins=("sales_person",)
+    ),
+    "total_sq_ft": SortColumn(Fab.total_sqft),
+    "no_of_pieces": SortColumn(Fab.no_of_pieces),
+    "revenue": SortColumn(Fab.revenue),
+    "current_stage": SortColumn(Fab.current_stage),
+    # Ascending lists active FABs first, as the ON HOLD column does on screen.
+    "on_hold": SortColumn(sa.case((Fab.status_id == 0, 1), else_=0)),
+    "install_date": SortColumn(_latest_install_scheduled_date_expr()),
+    "created_at": SortColumn(Fab.created_at),
+    "updated_at": SortColumn(Fab.updated_at),
+    "template_completed_date": SortColumn(Fab.template_completed_date),
+    "predraft_completed_date": SortColumn(Fab.predraft_completed_date),
+    "draft_completed_date": SortColumn(Fab.draft_completed_date),
+    "sct_completed_date": SortColumn(Fab.sct_completed_date),
+    "shop_date_schedule": SortColumn(Fab.shop_date_schedule),
+    "final_programming_completed_date": SortColumn(Fab.final_programming_completed_date),
+    "shop_est_completion_date": SortColumn(Fab.shop_est_completion_date),
+}
+
+
+def _fab_list_order_by(sort_by: Optional[str], sort_dir: Optional[str], latest_templating):
+    """(ORDER BY clauses, joins they need) for a sort_by column.
+
+    (None, ()) when there is no sort_by or it is one of the fixed SORT_ORDERS, which are
+    applied as before. An unknown column or direction is refused with 400.
+    """
+    if not sort_by or sort_by in SORT_ORDERS:
+        return None, ()
+    columns = {
+        **FAB_SORT_COLUMNS,
+        "template_schedule": SortColumn(latest_templating.c.schedule_start_date, joins=("templating",)),
+    }
+    # Fixed orders are listed too so the error names everything sort_by accepts.
+    order_by = order_by_for({**dict.fromkeys(SORT_ORDERS), **columns}, sort_by, sort_dir, Fab.id)
+    return order_by, columns[sort_by].joins
+
+
+def _fab_list_ids_query(
+    query, skip: int, limit: Optional[int], current_stage: Optional[str], latest_templating,
     needs_job_search: bool = False, needs_account_search: bool = False,
-    sort_by: Optional[str] = None,
+    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(),
 ):
-    """Select the requested FAB IDs before joining their detail records."""
+    """IDs of the FABs matching the list filters, in list order; ``limit=None`` returns them all."""
     page_query = select(Fab.id).select_from(Fab)
-    if needs_job_search or needs_account_search or sort_by == "job_number_desc":
+    if needs_job_search or needs_account_search or sort_by == "job_number_desc" or "job" in sort_joins:
         page_query = page_query.outerjoin(BusinessJob, Fab.job_id == BusinessJob.id)
-    if needs_account_search:
+    if needs_account_search or "account" in sort_joins:
         page_query = page_query.outerjoin(Account, BusinessJob.account_id == Account.id)
-    if current_stage == "templating":
+    if "sales_person" in sort_joins:
+        page_query = page_query.outerjoin(User, Fab.sales_person_id == User.id)
+    if current_stage == "templating" or "templating" in sort_joins:
         page_query = page_query.outerjoin(latest_templating, sa.literal(True))
     if query.whereclause is not None:
         page_query = page_query.where(query.whereclause)
+    if order_by:
+        # A column the user sorted by: applies to every matching FAB, not just one page.
+        page_query = page_query.order_by(*order_by)
+        return page_query if limit is None else page_query.offset(skip).limit(limit)
     if sort_by in SORT_ORDERS:
         # Page-level overrides (View All Fabs, Job Status) ignore the stage ordering.
-        page_query = page_query.order_by(*SORT_ORDERS[sort_by]).offset(skip).limit(limit)
-    else:
-        page_query = _apply_pagination_and_ordering(
-            page_query, skip, limit, current_stage, latest_templating,
-        ).order_by(Fab.id.asc())
-    page = page_query.subquery("fab_page")
+        page_query = page_query.order_by(*SORT_ORDERS[sort_by])
+        return page_query if limit is None else page_query.offset(skip).limit(limit)
+    return _apply_pagination_and_ordering(
+        page_query, skip, limit, current_stage, latest_templating,
+    ).order_by(Fab.id.asc())
+
+
+def _paginate_fab_list_query(
+    query, skip: int, limit: int, current_stage: Optional[str], latest_templating,
+    needs_job_search: bool = False, needs_account_search: bool = False,
+    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(),
+):
+    """Select the requested FAB IDs before joining their detail records."""
+    page = _fab_list_ids_query(
+        query, skip, limit, current_stage, latest_templating,
+        needs_job_search, needs_account_search,
+        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
+    ).subquery("fab_page")
     # Re-applying the list filters here made Postgres join every matching FAB before narrowing to the page.
     query = _fab_list_detail_select(latest_templating).where(Fab.id.in_(select(page.c.id)))
+    if order_by:
+        return query.order_by(*order_by).limit(limit)
     if sort_by in SORT_ORDERS:
         return query.order_by(*SORT_ORDERS[sort_by]).limit(limit)
     return _apply_pagination_and_ordering(
         query, 0, limit, current_stage, latest_templating,
     ).order_by(Fab.id.asc())
+
+
+async def _hydrate_fab_list_rows(db: AsyncSession, rows) -> List[dict]:
+    """FAB list rows as the dictionaries the list returns, with their related data loaded in batches."""
+    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    await _batch_load_fab_related_data(db, fabs)
+
+    fab_ids = [f["id"] for f in fabs]
+    plans_map = await get_plans_map_for_fabs(db, fab_ids)
+    for f in fabs:
+        plans = plans_map.get(f["id"], [])
+        f["plans"] = plans
+        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
+        f["estimated_completion_date"] = estimated_completion_date
+        f["percentage_completion"] = percentage_completion
+        f["shop_current_stage"] = _get_shop_current_stage(plans)
+        f["needs_shop_est_date"] = _needs_shop_est_date(f, plans)
+
+    resurface_scheduling_map = await _batch_load_resurface_scheduling_responses(db, fab_ids)
+    for f in fabs:
+        f["resurface_scheduling"] = resurface_scheduling_map.get(f["id"])
+
+    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
+    for f in fabs:
+        f["install_details"] = install_scheduling_map.get(f["id"])
+    return fabs
+
+
+async def _no_export_batches():
+    for batch in ():
+        yield batch
+
+
+async def _one_export_batch(rows: List[dict]):
+    yield rows
+
+
+async def _fab_export_batches(db: AsyncSession, fab_ids: List[int], latest_templating):
+    """The FABs to export, a batch at a time and in the order of ``fab_ids``.
+
+    Runs while the file is being sent, on the request's own session so the same
+    deleted/archived visibility applies as for the list.
+    """
+    try:
+        for start in range(0, len(fab_ids), EXPORT_BATCH_SIZE):
+            chunk = fab_ids[start:start + EXPORT_BATCH_SIZE]
+            rows = (await db.execute(
+                _fab_list_detail_select(latest_templating).where(Fab.id.in_(chunk))
+            )).all()
+            rows_by_id = {row[0].id: row for row in rows}
+            yield await _hydrate_fab_list_rows(db, [rows_by_id[i] for i in chunk if i in rows_by_id])
+            # Keep memory flat on long exports: the rows are plain dictionaries by now.
+            db.expunge_all()
+    finally:
+        await db.close()
 
 
 def _apply_pagination_and_ordering(query, skip: int, limit: int, current_stage: Optional[str], latest_templating):
