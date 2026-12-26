@@ -419,7 +419,7 @@ async def get_employees(
     role_id: Optional[int] = Query(None, description="Filter by role ID"),
     email: Optional[str] = Query(None, description="Filter by exact email address"),
     phone: Optional[str] = Query(None, description="Filter by phone number"),
-    sort_by: Optional[str] = Query("first_name", description="Field to sort by (id, first_name, last_name, email, created_at, username; or a column of the Employees table: name, department_name, status_name, hcp_employee_id)"),
+    sort_by: Optional[str] = Query("first_name", description="Field to sort by (id, first_name, last_name, email, created_at, username; or a column of the Employees table: name, department_name, role_name, status_name, hcp_employee_id)"),
     sort_order: Optional[str] = Query("asc", description="Sort order (asc, desc)"),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every employee matching the filters (in the sort order), 'page' (default) for the requested page"),

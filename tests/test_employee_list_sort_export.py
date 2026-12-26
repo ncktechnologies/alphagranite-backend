@@ -12,6 +12,7 @@ from sqlmodel import SQLModel
 
 import src.app.database.model_registry  # noqa: F401
 from src.app.database.department import Department
+from src.app.database.role import Role
 from src.app.database.status import Status
 from src.app.database.user import User
 from src.app.routers import employee as employee_router
@@ -31,6 +32,8 @@ PEOPLE = [
     (4, "adam", "Brown", SALES, ACTIVE, "555-0104", "HCP-2"),
     (5, "Dan", "Marble", SHOP, ACTIVE, None, None),
 ]
+ROLES = {7: "sales", 8: "Installer"}
+ROLE_OF = {1: 7, 2: 8, 3: 7}  # the others have no role
 
 
 @pytest_asyncio.fixture
@@ -38,17 +41,20 @@ async def db():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     async with engine.begin() as conn:
         await conn.run_sync(
-            lambda sync: SQLModel.metadata.create_all(sync, tables=[User.__table__, Department.__table__, Status.__table__])
+            lambda sync: SQLModel.metadata.create_all(sync, tables=[User.__table__, Department.__table__, Role.__table__, Status.__table__])
         )
         for value_id, name in [(ACTIVE, "Active"), (INACTIVE, "Inactive")]:
             await conn.execute(Status.__table__.insert(), {"value_id": value_id, "name": name, "slug": name.lower()})
         for dept_id, name in [(SALES, "Sales"), (SHOP, "shop")]:
             await conn.execute(Department.__table__.insert(), {"id": dept_id, "name": name, "status": ACTIVE})
+        for role_id, name in ROLES.items():
+            await conn.execute(Role.__table__.insert(), {"id": role_id, "name": name, "status": ACTIVE})
         for user_id, first, last, department, status, phone, hcp in PEOPLE:
             await conn.execute(User.__table__.insert(), {
                 "id": user_id, "first_name": first, "last_name": last, "username": f"user{user_id}",
                 "email": f"{first.lower()}.{last.lower()}@example.test", "password": "x", "employee_id": uuid.uuid4(),
                 "department": department, "status": status, "phone": phone, "hcp_employee_id": hcp,
+                "role_id": ROLE_OF.get(user_id),
             })
     sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     async with sessions() as session:
@@ -68,6 +74,9 @@ async def test_table_columns_sort_by_what_they_show(db):
     # DEPARTMENT and STATUS by their names, not their ids; employee id breaks ties.
     assert await _ids(db, sort_by="department_name", sort_order="asc") == [2, 4, 1, 3, 5]
     assert await _ids(db, sort_by="status_name", sort_order="desc") == [3, 1, 2, 4, 5]
+    # ROLE by name; no role sorts last in both directions.
+    assert await _ids(db, sort_by="role_name", sort_order="asc") == [2, 1, 3, 4, 5]
+    assert await _ids(db, sort_by="role_name", sort_order="desc") == [1, 3, 2, 4, 5]
     # No HCP id sorts last in both directions.
     assert await _ids(db, sort_by="hcp_employee_id", sort_order="asc") == [3, 4, 1, 2, 5]
     assert await _ids(db, sort_by="hcp_employee_id", sort_order="desc") == [1, 4, 3, 2, 5]
@@ -99,7 +108,7 @@ def test_export_cells_read_as_the_table_shows_them():
     assert [label for label, _ in resolved] == ["HCP EMPLOYEE ID", "EMPLOYEE NAME", "EMAIL", "DEPARTMENT", "PHONE NO", "ROLE", "STATUS"]
     row = {"hcp_employee_id": "HCP-3", "first_name": "Carla", "last_name": "Stone", "email": "carla@example.test",
            "department_name": "Shop", "phone": "555-0101", "status_name": "Active"}
-    # The list has no role name, so the table shows a dash under ROLE.
+    # An employee without a role: the table shows a dash.
     assert _cells(row) == ["HCP-3", "Carla Stone", "carla@example.test", "Shop", "555-0101", "-", "Active"]
     assert _cells({"first_name": "Dan", "last_name": "Marble"}, "hcp_employee_id,email,department,phone,status") == ["", "", "-", "-", "-"]
 
@@ -125,9 +134,9 @@ async def test_all_pages_export_has_every_filtered_employee_in_the_sort_order(db
     assert await _csv(response) == [
         ["EMPLOYEE NAME", "DEPARTMENT", "PHONE NO", "ROLE", "STATUS"],
         ["adam Brown", "Sales", "555-0104", "-", "Active"],
-        ["Adam Young", "Sales", "-", "-", "Active"],
-        ["Bea Adams", "shop", "555-0103", "-", "Inactive"],
-        ["carla Stone", "shop", "555-0101", "-", "Active"],
+        ["Adam Young", "Sales", "-", "Installer", "Active"],
+        ["Bea Adams", "shop", "555-0103", "sales", "Inactive"],
+        ["carla Stone", "shop", "555-0101", "sales", "Active"],
         ["Dan Marble", "shop", "-", "-", "Active"],
     ]
     filtered = await _call(db, export_format="csv", scope="all", department_id=SHOP, status_id=ACTIVE, columns="name", sort_by="name")

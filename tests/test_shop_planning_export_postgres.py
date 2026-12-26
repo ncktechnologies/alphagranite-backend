@@ -42,6 +42,7 @@ from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import fabs
 from src.app.service.fab_list_export import FAB_EXPORT_LISTS, SHOP_CUT_SECTION_IDS
 from src.app.utils.config import get_db
+from src.app.utils.helpers import APP_TIMEZONE_NAME
 from tests.test_fab_list_export_postgres import DATABASE_URL, _create_tables
 
 pytestmark = [
@@ -118,7 +119,8 @@ def _fab(fab_id: int) -> dict:
 
 @pytest_asyncio.fixture
 async def api():
-    engine = create_async_engine(DATABASE_URL)
+    # The session time zone the app itself uses (see src/app/utils/config.py).
+    engine = create_async_engine(DATABASE_URL, connect_args={"server_settings": {"timezone": APP_TIMEZONE_NAME}})
     tables = SQLModel.metadata.tables
     async with engine.begin() as conn:
         await conn.run_sync(_create_tables)
