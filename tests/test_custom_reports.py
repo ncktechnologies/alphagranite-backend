@@ -21,13 +21,15 @@ from sqlalchemy.ext.compiler import compiles
 import src.app.database.model_registry  # noqa: F401
 import src.app.interface.generated_schemas  # noqa: F401
 from src.app.custom_reports import FLAG, service
-from src.app.custom_reports.catalog import DATA_SETS
+from src.app.custom_reports.data_sets import DATA_SETS
 from src.app.custom_reports.models import SavedReport
+from src.app.custom_reports.templates import TEMPLATES
 from src.app.custom_reports.router import router
 from src.app.database import get_db
 from src.app.database.account import Account
 from src.app.database.action_menu import ActionMenu
 from src.app.database.business_job import BusinessJob
+from src.app.database.department import Department
 from src.app.database.edge import Edge
 from src.app.database.fab import Fab
 from src.app.database.permission import Permission
@@ -50,7 +52,7 @@ pytestmark = pytest.mark.asyncio
 DATABASE_URL = os.getenv("FAB_LIST_TEST_DATABASE_URL") or "sqlite+aiosqlite://"
 TABLES = [
     model.__table__ for model in (
-        Status, User, Role, Permission, ActionMenu, UserRole, RolePermission, Account, BusinessJob, StoneType,
+        Status, Department, User, Role, Permission, ActionMenu, UserRole, RolePermission, Account, BusinessJob, StoneType,
         StoneColor, StoneThickness, Edge, Fab, InstallScheduling, PlanningSection, WorkStation, ShopCutPlan, SavedReport,
     )
 ]
@@ -337,21 +339,183 @@ async def test_empty_repeated_and_unnamed_are_refused(api):
     await api.call("POST", "/run", 422, json={})
 
 
-async def test_every_column_of_every_data_set_runs_sorts_and_filters(api):
-    samples = {"number": 1, "money": 1, "text": "a", "date": "2026-12-01"}
-    for data_set in DATA_SETS.values():
-        data = await api.run(data_set.columns, dataset=data_set.key)
-        assert data["total"] > 0 and set(data["rows"][0]) >= set(data_set.columns)
-        assert set(data_set.default_columns) <= set(data_set.columns)
+async def test_every_column_runs_sorts_and_filters(api):
+    samples = {"number": 1, "money": 1, "percent": 1, "text": "a", "date": "2026-12-01"}
+    for key in ("fabs", "jobs", "installs", "shop_activity"):
+        data_set = DATA_SETS[key]
+        # A report holds 40 columns, so the wide ones are read in parts.
+        columns = list(data_set.columns)
+        for start in range(0, len(columns), 40):
+            data = await api.run(columns[start:start + 40], dataset=key)
+            assert data["total"] > 0 and set(data["rows"][0]) >= set(columns[start:start + 40])
         for column in data_set.columns.values():
             for direction in ("asc", "desc"):
-                await api.run([column.key], dataset=data_set.key, sort={"column": column.key, "direction": direction})
+                await api.run([column.key], dataset=key, sort={"column": column.key, "direction": direction}, page_size=1)
             for operator in service.OPERATORS[column.type]:
                 value = ["a"] if operator in ("in", "not_in") else 5 if operator.endswith("_days") else samples.get(column.type)
                 to = {"date": "2026-12-31"}.get(column.type, 9)
-                await api.run([column.key], [where(column.key, operator, value, to)], dataset=data_set.key)
+                await api.run([column.key], [where(column.key, operator, value, to)], dataset=key, page_size=1)
             if column.type == "choice":
-                await api.call("GET", f"/datasets/{data_set.key}/columns/{column.key}/choices")
+                await api.call("GET", f"/datasets/{key}/columns/{column.key}/choices")
+
+
+def test_the_catalogue_is_sound():
+    secrets = ("password", "otp", "token", "secret", "gender", "home_address", "old_values", "new_values")
+    for data_set in DATA_SETS.values():
+        labels = [column.label for column in data_set.columns.values()]
+        assert len(set(labels)) == len(labels), data_set.key
+        assert set(data_set.default_columns) <= set(data_set.columns), data_set.key
+        assert not any(word in key for key in data_set.columns for word in secrets), data_set.key
+        if data_set.loader:
+            assert data_set.access, f"{data_set.key} shows a report's figures without its permission"
+
+
+# ---------------------------------------------------------------- summaries
+
+def group(column, by=None):
+    return {"key": f"group_{column}", "column": column, "by": by}
+
+
+def figure(name, function, column=None, only=None, label=None):
+    return {"key": f"value_{name}", "function": function, "column": column, "where": only, "label": label}
+
+
+def calc(name, left, operator, right, kind="number"):
+    return {"key": f"calc_{name}", "label": name, "left": left, "operator": operator, "right": right, "format": kind}
+
+
+async def summary(api, expect=200, params=None, dataset="fabs", **definition):
+    response = await api.call("POST", "/run", expect, json={"definition": {"dataset": dataset, **definition}}, params=params or {})
+    return response.json().get("data")
+
+
+FIRST_TEN = [where("fab_id", "between", 1, 10)]
+
+
+async def test_a_summary_groups_counts_and_adds_up(api):
+    data = await summary(
+        api, filters=FIRST_TEN, group_by=[group("account")], totals=True, sort={"column": "value_revenue", "direction": "desc"},
+        measures=[figure("count", "count"), figure("revenue", "sum", "revenue"), figure("avg", "avg", "revenue"),
+                  figure("held", "count", "on_hold"), figure("types", "count_distinct", "fab_type"), figure("first", "min", "created_at"),
+                  figure("big", "count", None, where("revenue", "gte", 500))],
+        calculations=[calc("margin", "value_revenue", "percent", "value_count", "percent"), calc("each", "value_revenue", "divide", "value_count", "money"),
+                      calc("twice", "calc_each", "multiply", 2)],
+    )
+    # Account 2 has FABs 2, 4, 6, 8, 10; account 1 has 1, 3, 5, 7, 9.
+    assert [row["group_account"] for row in data["rows"]] == ["100% Stone_Co", "Smith Homes"]
+    assert data["rows"][0] == {
+        "group_account": "100% Stone_Co", "value_count": 5, "value_revenue": 3000, "value_avg": 600, "value_held": 1, "value_types": 2,
+        "value_first": "2026-12-07", "value_big": 3, "calc_margin": 60000, "calc_each": 600, "calc_twice": 1200,
+    }
+    # The average of all rows, not the sum or the average of the averages.
+    assert data["totals"]["value_count"] == 10 and data["totals"]["value_revenue"] == 5500
+    assert data["totals"]["value_avg"] == data["totals"]["calc_each"] == 550 and "group_account" not in data["totals"]
+    assert [column["type"] for column in data["columns"]] == [
+        "choice", "number", "money", "money", "number", "number", "date", "number", "percent", "money", "number"]
+
+
+@pytest.mark.parametrize("by, first, count", [
+    ("day", "2026-12-16", 120), ("week", "2026-12-14", 18), ("month", "2026-12-01", 5), ("quarter", "2026-10-01", 2), ("year", "2026-01-01", 1),
+])
+async def test_dates_group_by_period(api, by, first, count):
+    data = await summary(api, group_by=[group("created_at", by)], measures=[figure("count", "count")],
+                         sort={"column": "group_created_at", "direction": "desc"}, params={"page_size": 200})
+    assert (data["total"], data["rows"][0]["group_created_at"], data["columns"][0]["by"]) == (count, first, by)
+    assert sum(row["value_count"] for row in data["rows"]) == 120
+
+
+async def test_blank_groups_two_groups_and_no_group(api):
+    data = await summary(api, group_by=[group("current_stage"), group("on_hold")], measures=[figure("count", "count")])
+    found = {(row["group_current_stage"], row["group_on_hold"]): row["value_count"] for row in data["rows"]}
+    assert found == {("SCT", False): 96, (None, False): 23, (None, True): 1}
+    whole = await summary(api, measures=[figure("count", "count"), figure("sqft", "sum", "total_sqft")], totals=True)
+    assert whole["total"] == 1 and whole["rows"][0]["value_count"] == 120 and whole["totals"] is None
+
+
+async def test_a_list_can_have_totals_and_calculations(api):
+    data = await api.data("POST", "/run", json={"definition": {
+        "dataset": "fabs", "columns": ["fab_id", "account", "revenue"], "filters": FIRST_TEN, "totals": True,
+        "sort": {"column": "calc_margin", "direction": "asc"},
+        "calculations": [calc("margin", "gp", "percent", "revenue", "percent"), calc("per_sqft", "revenue", "divide", "total_sqft", "money"),
+                         calc("left", "revenue", "subtract", "gp", "money")],
+    }})
+    row = next(row for row in data["rows"] if row["fab_id"] == 7)
+    assert (row["calc_margin"], row["calc_per_sqft"], row["calc_left"]) == (10, None, 630)  # FAB 7 has 0 sq ft
+    # Revenue over square feet of all ten, and no total of the FAB ids.
+    assert data["totals"] == {"revenue": 5500, "calc_margin": 10, "calc_per_sqft": round(5500 / 27, 2), "calc_left": 4950}
+
+
+@pytest.mark.parametrize("definition", [
+    {"group_by": [group("account")]},  # no figure
+    {"measures": [figure("x", "count")], "group_by": [{**group("account"), "key": "account"}]},  # a key of another kind
+    {"measures": [figure("x", "count"), figure("x", "count")]},
+    {"measures": [figure("x", "median", "revenue")]},
+    {"columns": ["fab_id"], "calculations": [calc("x", "revenue", "power", 2)]},
+])
+async def test_malformed_summaries_are_refused(api, definition):
+    await api.call("POST", "/run", 422, json={"definition": {"dataset": "fabs", **definition}})
+
+
+@pytest.mark.parametrize("definition", [
+    {"measures": [figure("x", "sum", "account")]},
+    {"measures": [figure("x", "sum")]},
+    {"measures": [figure("x", "sum", "password")]},
+    {"measures": [figure("x", "count", None, where("password", "is_empty"))]},
+    {"measures": [figure("x", "count")], "group_by": [group("account", "month")]},
+    {"measures": [figure("x", "count")], "calculations": [calc("y", "value_z", "divide", 2)]},
+    {"measures": [figure("x", "count")], "calculations": [calc("y", "revenue", "divide", 2)]},
+    {"columns": ["fab_id"], "calculations": [calc("y", "account", "divide", 2)]},
+    {"columns": ["fab_id"], "calculations": [calc("y", 1, "divide", 2)]},
+    {"measures": [figure("x", "count")], "chart": {"type": "bar", "values": ["value_x"]}},
+    {"measures": [figure("x", "count")], "group_by": [group("account")], "chart": {"type": "bar", "values": ["value_y"]}},
+])
+async def test_impossible_summaries_are_refused(api, definition):
+    await api.call("POST", "/run", 400, json={"definition": {"dataset": "fabs", **definition}})
+
+
+async def test_a_shared_summary_leaves_out_money_the_reader_may_not_see(api):
+    definition = {"dataset": "fabs", "group_by": [group("account")], "measures": [figure("count", "count"), figure("money", "sum", "revenue")],
+                  "calculations": [calc("each", "value_money", "divide", "value_count"), calc("twice", "calc_each", "multiply", 2)], "totals": True}
+    saved = await api.as_user(OFFICE).data("POST", "/reports", 201, json={"name": "Money", "definition": definition, "shared_role_ids": [READERS]})
+    data = await api.as_user(READER).data("POST", "/run", json={"report_id": saved["id"]})
+    assert [column["key"] for column in data["columns"]] == ["group_account", "value_count"]
+    assert data["hidden_columns"] == ["Total Revenue", "each", "twice"] and set(data["totals"]) == {"value_count"}
+    await api.as_user(WRITER).call("POST", "/run", 403, json={"definition": definition})
+
+
+async def test_a_summary_export_names_its_periods_and_ends_with_the_total(api):
+    response = await api.call("POST", "/export", json={"definition": {
+        "dataset": "fabs", "group_by": [group("created_at", "month"), group("account")], "totals": True, "filters": FIRST_TEN,
+        "measures": [figure("count", "count", label="FABs")]}})
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows == [["Month (Created)", "Account", "FABs"], ["2026-12", "100% Stone_Co", "5"], ["2026-12", "Smith Homes", "5"], ["Total", "", "10"]]
+
+
+async def test_starting_points_and_data_follow_their_reports_permission(api):
+    catalog = await api.as_user(WRITER).data("GET", "/catalog")
+    offered = {item["key"] for item in catalog["datasets"]}
+    assert {"fabs", "drafting", "notes"} <= offered
+    assert not offered & {"audit_log", "shop_labor_weeks", "installer_rates", "cost_of_stone", "time_entries", "redos"}
+    assert catalog["templates"] == []
+    definition = {"dataset": "shop_labor_weeks", "columns": ["week_ending"]}
+    await api.call("POST", "/run", 403, json={"definition": definition})
+    await api.call("POST", "/reports", 403, json={"name": "Wages", "definition": definition})
+    await api.call("GET", "/datasets/audit_log/columns/person/choices", 403)
+
+    catalog = await api.as_user(ADMIN).data("GET", "/catalog")
+    assert {item["key"] for item in catalog["datasets"]} == set(DATA_SETS)
+    assert {item["key"] for item in catalog["templates"]} == {item.key for item in TEMPLATES}
+    # A shared report on data the reader has no permission for stays closed.
+    saved = await api.data("POST", "/reports", 201, json={"name": "Changes", "definition": {"dataset": "audit_log", "columns": ["person"]}, "shared_role_ids": [READERS]})
+    await api.as_user(READER).call("POST", "/run", 403, json={"report_id": saved["id"]})
+    assert (await api.as_user(READER).data("GET", "/catalog"))["templates"] == []
+
+
+async def test_worked_out_figures_need_a_period(api):
+    for filters, words in (([], "start date"), ([where("date", "on_or_before", "2026-12-01")], "start date"),
+                           ([where("date", "between", "2020-01-01", "2026-12-01")], "shorter period")):
+        response = await api.call("POST", "/run", 400, json={"definition": {"dataset": "daily_completion", "columns": ["date"], "filters": filters}})
+        assert words in response.text
 
 
 async def test_values_come_back_ready_to_show(api):
@@ -440,7 +604,7 @@ async def test_a_saved_report_reopens_as_it_was_built(api):
         "name": " Last week ", "description": " New FABs ", "definition": definition, "shared_role_ids": [READERS, READERS]})
     opened = await api.data("GET", f"/reports/{saved['id']}")
     assert (opened["name"], opened["description"], opened["dataset_label"]) == ("Last week", "New FABs", "FABs")
-    assert opened["definition"] == definition and opened["shared_role_ids"] == [READERS]
+    assert {key: opened["definition"][key] for key in definition} == definition and opened["shared_role_ids"] == [READERS]
     data = await api.data("POST", "/run", json={"report_id": saved["id"]})
     assert [column["key"] for column in data["columns"]] == ["account", "fab_id"]
     assert [row["fab_id"] for row in data["rows"]] == list(range(1, 8))
@@ -456,3 +620,9 @@ async def test_a_user_can_keep_only_so_many_reports(api, monkeypatch):
     monkeypatch.setattr("src.app.custom_reports.router.MAX_REPORTS_PER_USER", 1)
     await api.save()
     await api.save(name="Second", expect=400)
+
+
+async def test_a_total_of_a_total_column_is_not_called_total_twice():
+    column = service.column_for(service.DATA_SETS["fabs"], "total_sqft")
+    label = lambda function: service._measure_column(service.ReportMeasure(key="value_x", function=function, column="total_sqft"), column).label
+    assert (label("sum"), label("avg")) == ("Total sq ft", "Average Total sq ft")

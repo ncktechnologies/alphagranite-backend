@@ -3,7 +3,7 @@
 Read on "Custom Reports" opens and exports the reports shared with the user's roles.
 Write also builds, saves, shares and deletes the user's own reports.
 """
-from typing import Optional
+from typing import Iterable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
@@ -12,9 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.custom_reports import custom_reports_enabled
 from src.app.custom_reports import service
-from src.app.custom_reports.catalog import CHOICE, DATA_SETS
+from src.app.custom_reports.catalog import CHOICE
+from src.app.custom_reports.data_sets import DATA_SETS
 from src.app.custom_reports.models import SavedReport
 from src.app.custom_reports.service import ReportDefinition, ReportSort
+from src.app.custom_reports.templates import TEMPLATES
 from src.app.database import get_db
 from src.app.database.role import Role
 from src.app.database.user import User
@@ -52,14 +54,28 @@ async def _allowed(db: AsyncSession, user: User, resource: str, action: str) -> 
     return True
 
 
-async def _money_access(db: AsyncSession, user: User) -> set[str]:
+async def _access(db: AsyncSession, user: User, rules: Iterable[str]) -> set[str]:
+    """The money columns the user may see, and which of ``rules`` ("menu:action") they hold."""
+    held: dict[str, bool] = {}
+
+    async def holds(rule: str) -> bool:
+        if rule not in held:
+            held[rule] = await _allowed(db, user, *rule.split(":"))
+        return held[rule]
+
     access = set()
-    for name, rules in service.MONEY_ACCESS.items():
-        for resource, action in rules:
-            if await _allowed(db, user, resource, action):
+    for name, money_rules in service.MONEY_ACCESS.items():
+        for resource, action in money_rules:
+            if await holds(f"{resource}:{action}"):
                 access.add(name)
                 break
-    return access
+    for rule in rules:
+        await holds(rule)
+    return access | {rule for rule, allowed in held.items() if allowed}
+
+
+async def _access_to(db: AsyncSession, user: User, definition: ReportDefinition) -> set[str]:
+    return await _access(db, user, service.data_set_for(definition.dataset).access)
 
 
 async def _role_ids(db: AsyncSession, user: User) -> set[int]:
@@ -104,11 +120,23 @@ def _value_labels(definition: dict) -> dict[str, dict[str, str]]:
     """The text people know for the values its filters use ("sales_ct" -> "SCT"), by column."""
     data_set = DATA_SETS.get((definition or {}).get("dataset"))
     labels: dict[str, dict[str, str]] = {}
-    for item in (definition or {}).get("filters") or []:
+    filters = [
+        *((definition or {}).get("filters") or []),
+        *(item["where"] for item in (definition or {}).get("measures") or [] if item.get("where")),
+    ]
+    for item in filters:
         column = data_set.columns.get(item.get("column")) if data_set else None
         if column is not None and column.display and isinstance(item.get("value"), list):
             labels.setdefault(column.key, {}).update({value: column.display(value) for value in item["value"]})
     return labels
+
+
+def _whole(definition: dict) -> dict:
+    """The definition with every part it can have; reports saved earlier lack the newer ones."""
+    try:
+        return ReportDefinition.model_validate(definition).model_dump(mode="json")
+    except ValidationError:
+        return definition
 
 
 def _report_dict(report: SavedReport, user: User, owner_name: Optional[str]) -> dict:
@@ -117,7 +145,7 @@ def _report_dict(report: SavedReport, user: User, owner_name: Optional[str]) -> 
         "id": report.id,
         "name": report.name,
         "description": report.description,
-        "definition": report.definition,
+        "definition": _whole(report.definition),
         "value_labels": _value_labels(report.definition),
         "dataset_label": getattr(DATA_SETS.get((report.definition or {}).get("dataset")), "label", None),
         "shared_role_ids": report.shared_role_ids or [],
@@ -163,14 +191,29 @@ class RunBody(BaseModel):
 
 
 async def _query_for(db: AsyncSession, user: User, body: RunBody) -> tuple[service.ReportQuery, str]:
-    access = await _money_access(db, user)
     if body.report_id is not None:
         report = await _visible_report(db, user, body.report_id)
-        return service.build_query(_stored_definition(report), access, body.sort), report.name
-    if not await _allowed(db, user, PERMISSION, "create"):
-        raise error_response("You can open shared reports but not build new ones", 403)
-    service.check_definition(body.definition, access)
-    return service.build_query(body.definition, access, body.sort), "custom-report"
+        definition, name = _stored_definition(report), report.name
+        query = service.build_query(definition, await _access_to(db, user, definition), body.sort)
+    else:
+        if not await _allowed(db, user, PERMISSION, "create"):
+            raise error_response("You can open shared reports but not build new ones", 403)
+        access, name = await _access_to(db, user, body.definition), "custom-report"
+        service.check_definition(body.definition, access)
+        query = service.build_query(body.definition, access, body.sort)
+    await service.prepare(db, query, user)
+    return query, name
+
+
+def _totals_line(query: service.ReportQuery, totals: dict) -> dict:
+    """The totals as a last row, with "Total" in the first column that has no figure."""
+    line = {column.key: totals.get(column.key) for column in query.columns}
+    first = query.columns[0]
+    if line[first.key] is None:
+        line[first.key] = "Total"
+        # The word is not a date, whatever the column holds.
+        first.by = None
+    return line
 
 
 async def _check_roles(db: AsyncSession, role_ids: list[int]) -> list[int]:
@@ -191,7 +234,8 @@ async def get_status(_: User = Depends(get_current_user)):
 @feature.get("/catalog")
 async def get_catalog(db: AsyncSession = Depends(get_db), user: User = Depends(can_read)):
     """The data sets, the columns this user may use and the roles a report can be shared with."""
-    access = await _money_access(db, user)
+    rules = [*(rule for item in DATA_SETS.values() for rule in item.access), *(rule for item in TEMPLATES for rule in item.access)]
+    access = await _access(db, user, rules)
     writer = await _allowed(db, user, PERMISSION, "create")
     roles = (await db.execute(select(Role.id, Role.name).order_by(Role.name))).all() if writer else []
     return success_response({
@@ -203,27 +247,42 @@ async def get_catalog(db: AsyncSession = Depends(get_db), user: User = Depends(c
                 "key": data_set.key,
                 "label": data_set.label,
                 "description": data_set.description,
+                "group": data_set.group,
+                "default_filters": list(data_set.default_filters),
+                "period_column": data_set.period,
                 "default_columns": list(data_set.default_columns),
                 "columns": [
-                    {"key": column.key, "label": column.label, "type": column.type, "group": column.group, "link": column.link}
+                    {"key": column.key, "label": column.label, "type": column.type, "group": column.group, "link": column.link,
+                     "adds_up": column.adds_up}
                     for column in data_set.columns.values()
                     if service.can_see(column, access)
                 ],
             }
             for data_set in DATA_SETS.values()
+            if service.can_open(data_set, access)
+        ],
+        "templates": [
+            {
+                "key": item.key, "report": item.report, "name": item.name, "description": item.description, "path": item.path,
+                "definition": item.definition.model_dump(mode="json"),
+            }
+            for item in TEMPLATES
+            if writer and item.usable(access)
         ],
     })
 
 
 @feature.get("/datasets/{dataset}/columns/{column_key}/choices")
 async def get_choices(
-    dataset: str, column_key: str, db: AsyncSession = Depends(get_db), _: User = Depends(can_write)
+    dataset: str, column_key: str, db: AsyncSession = Depends(get_db), user: User = Depends(can_write)
 ):
     data_set = service.data_set_for(dataset)
+    if not service.can_open(data_set, await _access(db, user, data_set.access)):
+        raise error_response(f"You don't have access to {data_set.label}", 403)
     column = service.column_for(data_set, column_key)
     if column.type != CHOICE:
         raise error_response(f"{column.label} has no list of values", 400)
-    return success_response(await service.column_choices(db, data_set, column))
+    return success_response(await service.column_choices(db, data_set, column, user))
 
 
 @feature.post("/run")
@@ -240,9 +299,10 @@ async def run_report(
     rows = await service.fetch_rows(db, query, (page - 1) * page_size, page_size) if total else []
     return success_response({
         "columns": [
-            {"key": column.key, "label": column.label, "type": column.type, "link": column.link}
+            {"key": column.key, "label": column.label, "type": column.type, "link": column.link, "by": column.by}
             for column in query.columns
         ],
+        "totals": await service.fetch_totals(db, query) if total else None,
         "hidden_columns": query.hidden,
         "rows": rows,
         "total": total,
@@ -257,8 +317,16 @@ async def export_report(body: RunBody, db: AsyncSession = Depends(get_db), user:
     query, name = await _query_for(db, user, body)
     total = await service.count_rows(db, query)
     ensure_within_export_limit(total)
-    columns = [(column.label, lambda row, key=column.key: row[key]) for column in query.columns]
-    lines = stream_csv(columns, service.row_batches(db, query, total))
+    columns = [(column.label, lambda row, column=column: service.export_value(column, row[column.key])) for column in query.columns]
+    totals = await service.fetch_totals(db, query) if total else None
+
+    async def batches():
+        async for rows in service.row_batches(db, query, total):
+            yield rows
+        if totals:
+            yield [_totals_line(query, totals)]
+
+    lines = stream_csv(columns, batches())
     headers = dict(csv_response(name, lines, row_count=total).headers)
     # Sent whole, not streamed: the request logger replays a POST's body, and a streamed
     # answer stops after its first part when that happens.
@@ -292,7 +360,7 @@ async def get_report(report_id: int, db: AsyncSession = Depends(get_db), user: U
 
 @feature.post("/reports", status_code=201)
 async def create_report(body: ReportBody, db: AsyncSession = Depends(get_db), user: User = Depends(can_write)):
-    service.check_definition(body.definition, await _money_access(db, user))
+    service.check_definition(body.definition, await _access_to(db, user, body.definition))
     role_ids = await _check_roles(db, body.shared_role_ids)
     owned = (await db.execute(select(SavedReport.id).where(SavedReport.owner_id == user.id))).scalars().all()
     if len(owned) >= MAX_REPORTS_PER_USER:
@@ -315,7 +383,7 @@ async def update_report(
     report_id: int, body: ReportBody, db: AsyncSession = Depends(get_db), user: User = Depends(can_write)
 ):
     report = await _editable_report(db, user, report_id)
-    service.check_definition(body.definition, await _money_access(db, user))
+    service.check_definition(body.definition, await _access_to(db, user, body.definition))
     report.shared_role_ids = await _check_roles(db, body.shared_role_ids)
     report.name = body.name
     report.description = (body.description or "").strip() or None
