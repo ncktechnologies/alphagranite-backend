@@ -13,7 +13,7 @@ file and reported back to the web, which tells the user; it is never guessed.
 import re
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, AsyncIterator, Callable, Mapping, Optional, Sequence
 
 from src.app.utils.csv_export import ExportColumn
 from src.app.utils.helpers import APP_TZ
@@ -189,6 +189,10 @@ FAB_EXPORT_COLUMNS: dict[str, ExportColumn] = {
 }
 
 
+#: Set on the lines that stand for one of the FAB's shop plans.
+PLAN = "_plan"
+
+
 class FabExportList:
     """One page's table: its file name, default columns, and columns that read differently there."""
 
@@ -197,10 +201,23 @@ class FabExportList:
         filename: str,
         default_columns: Sequence[str],
         overrides: Optional[Mapping[str, ExportColumn]] = None,
+        lists_plans: bool = False,
     ):
+        """``lists_plans``: the table shows a FAB's shop plans under it, so the file does too."""
+        self.lists_plans = lists_plans
         self.filename = filename
         self.default_columns = tuple(default_columns)
         self.columns: dict[str, ExportColumn] = {**FAB_EXPORT_COLUMNS, **(overrides or {})}
+
+    def lines_of(self, fabs: Sequence[FabRow]) -> list[FabRow]:
+        """The lines of the file for these FABs: each FAB, followed by its plans when the table lists them."""
+        if not self.lists_plans:
+            return list(fabs)
+        return [line for fab in fabs for line in (fab, *({**fab, PLAN: plan} for plan in fab.get("plans") or []))]
+
+    async def lines(self, batches: AsyncIterator[Sequence[FabRow]]) -> AsyncIterator[list[FabRow]]:
+        async for batch in batches:
+            yield self.lines_of(batch)
 
 
 _COMMON_DEFAULTS = ("fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft")
@@ -658,13 +675,17 @@ def first_cut_plan(plans: Any) -> Optional[Mapping[str, Any]]:
     ))
 
 
-def _fixed2(value: Any) -> str:
-    """A number to two decimals, half rounding away from zero on its exact value (JavaScript's toFixed)."""
+def _fixed(value: Any, decimals: int) -> str:
+    """A number to ``decimals`` places, half rounding away from zero on its exact value (JavaScript's toFixed)."""
     try:
         number = float(value or 0)
     except (TypeError, ValueError):
         number = 0.0
-    return f"{Decimal(number).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):f}"
+    return f"{Decimal(number).quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP):f}"
+
+
+def _fixed2(value: Any) -> str:
+    return _fixed(value, 2)
 
 
 def _us_date(value: Any) -> str:
@@ -731,6 +752,141 @@ FAB_EXPORT_LISTS["shop_planning"] = FabExportList(
         "fab_type": ExportColumn("FAB TYPE", lambda row: (row.get("fab_type") or "N/A").upper()),
         "pieces": ExportColumn("NO. OF PIECES", lambda row: _number(row.get("no_of_pieces") or 0)),
         "shop_fab_notes": ExportColumn("SHOP NOTES", _shop_note),
+    },
+)
+
+
+# ---- Shop Status (web: pages/shop/components/statustable.tsx) ----
+# Each FAB is followed by one line per shop plan, as when its plans are opened on screen.
+
+_STAGE_NAMES = {7: "CUT", 8: "WJ", 9: "EDGING", 2: "MITER", 1: "CNC", 6: "HANDWORK"}
+
+
+def _fab_or_plan(fab_cell: Callable[[FabRow], str], plan_cell: Callable[[Mapping[str, Any]], str] = lambda plan: ""):
+    """A column with its own text on the FAB's line and on the lines of its plans."""
+    return lambda row: plan_cell(row[PLAN]) if row.get(PLAN) else fab_cell(row)
+
+
+def _plan_title(plan: Mapping[str, Any]) -> str:
+    name = plan.get("plan_name") or _STAGE_NAMES.get(plan.get("planning_section_id")) or "PLAN"
+    return f"{name} \u00b7 {plan.get('workstation_name') or '-'} \u00b7 {plan.get('operator_name') or '-'}"
+
+
+def _shop_est_date(row: FabRow) -> str:
+    return _us_date(row.get("shop_est_completion_date")) or ("Date needed" if row.get("needs_shop_est_date") else "")
+
+
+def _stage_progress(section_id: int, measure: str, unit: str, decimals: int) -> Callable[[FabRow], str]:
+    """A stage column: the FAB's amount for the stage and how far its plan is ("12.50 LF (40.00%)")."""
+
+    def value(row: FabRow) -> str:
+        plan = row.get(PLAN)
+        if plan is None:
+            plan = next((p for p in row.get("plans") or [] if p.get("planning_section_id") == section_id), {})
+        elif plan.get("planning_section_id") != section_id:
+            return ""
+        return f"{_fixed(row.get(measure), decimals)} {unit} ({_fixed(plan.get('work_percentage'), decimals)}%)"
+
+    return value
+
+
+FAB_EXPORT_LISTS["shop_status"] = FabExportList(
+    "shop-status",
+    ("fab_id", "job_no", "estimated_completion_date", "cut_date_scheduled", "install_date", "fab_info",
+     "total_sq_ft", "cut", "wj", "edging", "miter", "cnc", "handwork", "percent_complete", "fab_type", "pieces"),
+    {
+        # On screen the day is the heading above the FAB; the file has no headings, so each FAB carries it.
+        "estimated_completion_date": ExportColumn("EST. COMPLETION DATE", _fab_or_plan(_shop_est_date, _plan_title)),
+        "cut_date_scheduled": ExportColumn("CUT DATE SCHEDULED", _fab_or_plan(
+            lambda row: _us_date(row.get("shop_date_schedule")) or "-",
+            lambda plan: _us_date(plan.get("scheduled_start_date")) or "-",
+        )),
+        "install_date": ExportColumn("INSTALL DATE", _fab_or_plan(
+            lambda row: _us_date(_install(row).get("scheduled_install_date")) or "-"
+        )),
+        "fab_id": ExportColumn("FAB ID", _fab_or_plan(_field("id"))),
+        "job_no": ExportColumn("JOB NO", _fab_or_plan(lambda row: _job(row).get("job_number") or "N/A")),
+        "fab_info": ExportColumn("FAB INFO", _fab_or_plan(
+            _shop_planning_fab_info, lambda plan: f"Estimated hrs: {_number(plan.get('estimated_hours') or 0)}h"
+        )),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", _fab_or_plan(_fixed2_field("total_sqft"))),
+        "cut": ExportColumn("CUT SAW", _stage_progress(7, "total_sqft", "SF", 2)),
+        "wj": ExportColumn("CUT WJ", _stage_progress(8, "wj_linft", "LF", 2)),
+        "edging": ExportColumn("EDGING", _stage_progress(9, "edging_linft", "LF", 1)),
+        "miter": ExportColumn("MITER", _stage_progress(2, "miter_linft", "LF", 1)),
+        "cnc": ExportColumn("CNC", _stage_progress(1, "cnc_linft", "LF", 1)),
+        "handwork": ExportColumn("HANDWORK", _stage_progress(6, "total_sqft", "SF", 1)),
+        "percent_complete": ExportColumn("% COMPLETE", _fab_or_plan(
+            lambda row: _fixed2(row.get("percentage_completion")) + "%",
+            lambda plan: _fixed(plan.get("work_percentage"), 1) + "%",
+        )),
+        "fab_type": ExportColumn("FAB TYPE", _fab_or_plan(lambda row: row.get("fab_type") or "N/A")),
+        "pieces": ExportColumn("NO. OF PIECES", _fab_or_plan(lambda row: _number(row.get("no_of_pieces") or 0))),
+    },
+    lists_plans=True,
+)
+
+
+# ---- Resurfacing Status in the shop (GET /resurface-schedule; web: pages/shop/components/resurface_table.tsx) ----
+
+RESURFACING_SECTION_ID = 5
+
+
+def resurfacing_status_lines(
+    fabs: Sequence[FabRow], start: Optional[date] = None, end: Optional[date] = None,
+) -> list[FabRow]:
+    """The table's rows: one per resurfacing plan (those within the dates, when given), or the
+    FAB once when it has none. The web builds the same rows in src/lib/resurfacing-rows.ts."""
+
+    def in_range(plan: Mapping[str, Any]) -> bool:
+        if not (start or end):
+            return True
+        if not plan.get("scheduled_start_date"):
+            return False
+        day = display_date(plan["scheduled_start_date"], "%Y-%m-%d")
+        return (not start or day >= start.isoformat()) and (not end or day <= end.isoformat())
+
+    lines: list[FabRow] = []
+    for fab in fabs:
+        plans = [plan for plan in fab.get("plans") or [] if plan.get("planning_section_id") == RESURFACING_SECTION_ID]
+        lines += [{**fab, PLAN: plan} for plan in plans if in_range(plan)] if plans else [fab]
+    return lines
+
+
+def _stage_note_with_author(stage: str) -> Callable[[FabRow], str]:
+    def value(row: FabRow) -> str:
+        for note in row.get("fab_notes") or []:
+            if note.get("stage") == stage and (note.get("note") or "").strip():
+                return f"{note['note']} (by {note.get('created_by_name') or 'Unknown'})"
+        return "No notes"
+
+    return value
+
+
+FAB_EXPORT_LISTS["resurfacing_status"] = FabExportList(
+    "shop-resurfacing",
+    ("shop_est_completion_date", "shop_cut_date_scheduled", "shop_office_date_scheduled", "fab_type", "fab_id",
+     "job_no", "fab_info", "pieces", "total_sq_ft", "resurfacing_notes", "shop_fab_notes"),
+    {
+        "shop_est_completion_date": ExportColumn(
+            "SHOP EST COMPLETION DATE", lambda row: _us_date(row.get("shop_est_completion_date")) or "-"
+        ),
+        "shop_cut_date_scheduled": ExportColumn(
+            "SHOP CUT DATE SCHEDULED",
+            lambda row: _us_date((row.get(PLAN) or {}).get("scheduled_start_date")) or "-",
+        ),
+        "shop_office_date_scheduled": ExportColumn(
+            "OFFICE CUT DATE SCHEDULED", lambda row: _us_date(row.get("shop_date_schedule")) or "-"
+        ),
+        "fab_type": ExportColumn("FAB TYPE", lambda row: row.get("fab_type") or "N/A"),
+        "job_no": ExportColumn("JOB NO", lambda row: row.get("job_number") or "N/A"),
+        "fab_info": ExportColumn(
+            "FAB INFO", lambda row: _shop_planning_fab_info({**row, "job_details": {"name": row.get("job_name")}})
+        ),
+        "pieces": ExportColumn("NO. OF PIECES", lambda row: _number(row.get("no_of_pieces") or 0)),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", _fixed2_field("total_sqft")),
+        "resurfacing_notes": ExportColumn("NOTES", _stage_note_with_author("resurfacing")),
+        "shop_fab_notes": ExportColumn("SHOP NOTES", _stage_note_with_author("shop")),
     },
 )
 

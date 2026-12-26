@@ -44,12 +44,14 @@ from src.app.interface.business_schemas import (
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.utils.helpers import app_now, to_app_tz, app_today
-from src.app.utils.list_query import SortColumn, order_by_for
+from src.app.utils.list_query import SortColumn, order_by_for, sort_direction
 from src.app.utils.csv_export import (
     EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
     resolve_export_columns, stream_csv,
 )
-from src.app.service.fab_list_export import SHOP_CUT_SECTION_IDS, fab_export_list
+from src.app.service.fab_list_export import (
+    RESURFACING_SECTION_ID, SHOP_CUT_SECTION_IDS, fab_export_list, resurfacing_status_lines,
+)
 from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
 from src.app.utils.permissions import PermissionChecker
@@ -881,7 +883,7 @@ async def get_plans_map_for_fabs(db: AsyncSession, fab_ids: List[int]) -> dict[i
         .join(PlanningSection, PlanningSection.id == ShopCutPlan.planning_section_id, isouter=True)
         .join(User, User.id == ShopCutPlan.user_id, isouter=True)
         .where(ShopCutPlan.fab_id.in_(fab_ids))
-        .order_by(ShopCutPlan.fab_id, ShopCutPlan.sequence.asc())
+        .order_by(ShopCutPlan.fab_id, ShopCutPlan.sequence.asc(), ShopCutPlan.id.asc())
     )
     rows = (await db.execute(q)).all()
 
@@ -1244,6 +1246,8 @@ async def get_fabs(
     install_date_end: Optional[date] = Query(None, description="Filter FABs whose scheduled install (end date of the latest install schedule) is on or before this date (YYYY-MM-DD)"),
     shop_date_start: Optional[date] = Query(None, description="Filter by shop_date_schedule on or after this date (YYYY-MM-DD)"),
     shop_date_end: Optional[date] = Query(None, description="Filter by shop_date_schedule on or before this date (YYYY-MM-DD)"),
+    shop_est_start: Optional[date] = Query(None, description="Filter FABs whose shop estimated completion date is on or after this date (YYYY-MM-DD)"),
+    shop_est_end: Optional[date] = Query(None, description="Filter FABs whose shop estimated completion date is on or before this date (YYYY-MM-DD)"),
     template_completed_start: Optional[date] = Query(None, description="Filter by template_completed_date on or after this date (YYYY-MM-DD)"),
     template_completed_end: Optional[date] = Query(None, description="Filter by template_completed_date on or before this date (YYYY-MM-DD)"),
     predraft_completed_start: Optional[date] = Query(None, description="Filter by predraft_completed_date on or after this date (YYYY-MM-DD)"),
@@ -1258,6 +1262,7 @@ async def get_fabs(
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
     sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft, total_cut_lnft, shop_cut_date, pieces (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
     sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    group_by: Optional[str] = Query(None, description="Keep FABs of the same day together: 'shop_est_completion_date' orders the list by that day first (FABs without one last), and by sort_by, or the stage's own order, within each day. Sorting by the same date column sets the direction of the days."),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
     columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
@@ -1279,10 +1284,12 @@ async def get_fabs(
 
     # Check the sort and export options before touching the database.
     order_by, sort_joins = _fab_list_order_by(sort_by, sort_dir, latest_templating)
+    group_order = _fab_list_group_order(group_by, sort_by, sort_dir)
     export = export_mode(export_format, scope)
     export_columns: list = []
     skipped_columns: list = []
     export_filename = "fabs"
+    export_set = None
     if export:
         try:
             export_set = fab_export_list(export_list)
@@ -1317,7 +1324,11 @@ async def get_fabs(
 
     installer_assignment_filter = _installer_assignment_filter(installer_id) if installer_id is not None else None
     install_status_condition = _install_status_filter(normalized_install_status) if normalized_install_status else None
-    install_date_conditions = _install_end_date_conditions(install_date_start, install_date_end)
+    # Filters that read the same on the list, its total and the stage totals.
+    date_conditions = [
+        *_install_end_date_conditions(install_date_start, install_date_end),
+        *_shop_est_date_conditions(shop_est_start, shop_est_end),
+    ]
 
     if current_stage == "cut_list":
         await _transition_completed_cutlist_fabs_to_shop(db, current_user.id)
@@ -1373,8 +1384,8 @@ async def get_fabs(
         query = query.where(installer_assignment_filter)
     if install_status_condition is not None:
         query = query.where(install_status_condition)
-    if install_date_conditions:
-        query = query.where(*install_date_conditions)
+    if date_conditions:
+        query = query.where(*date_conditions)
 
     # install_completion: restrict installers to their scheduling assignments and requested date
     _installer_scheduling_filter = None
@@ -1416,24 +1427,29 @@ async def get_fabs(
         ids_query = _fab_list_ids_query(
             query, 0, None, current_stage, latest_templating,
             needs_job_search, needs_account_search,
-            sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
+            sort_by=sort_by, order_by=order_by, sort_joins=sort_joins, group_order=group_order,
         )
         matching = (await db.execute(
             select(func.count()).select_from(ids_query.order_by(None).subquery())
         )).scalar() or 0
         ensure_within_export_limit(matching)
         export_ids = list((await db.execute(ids_query)).scalars().all())
+        row_count = len(export_ids)
+        if export_set.lists_plans:
+            row_count += (await db.execute(
+                select(func.count(ShopCutPlan.id)).where(ShopCutPlan.fab_id.in_(ids_query.order_by(None)))
+            )).scalar() or 0
         return csv_response(
             export_filename,
-            stream_csv(export_columns, _fab_export_batches(db, export_ids, latest_templating)),
+            stream_csv(export_columns, export_set.lines(_fab_export_batches(db, export_ids, latest_templating))),
             skipped_columns,
-            row_count=len(export_ids),
+            row_count=row_count,
         )
 
     query = _paginate_fab_list_query(
         query, skip, limit, current_stage, latest_templating,
         needs_job_search, needs_account_search,
-        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
+        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins, group_order=group_order,
     )
 
     result = await db.execute(query)
@@ -1443,8 +1459,10 @@ async def get_fabs(
     fabs = await _hydrate_fab_list_rows(db, rows)
 
     if export == "page":
+        page_lines = export_set.lines_of(fabs)
         return csv_response(
-            export_filename, stream_csv(export_columns, _one_export_batch(fabs)), skipped_columns, row_count=len(fabs),
+            export_filename, stream_csv(export_columns, _one_export_batch(page_lines)), skipped_columns,
+            row_count=len(page_lines),
         )
 
     # Step 7: Get total count with stage-specific date filtering
@@ -1477,8 +1495,8 @@ async def get_fabs(
         count_query = count_query.where(installer_assignment_filter)
     if install_status_condition is not None:
         count_query = count_query.where(install_status_condition)
-    if install_date_conditions:
-        count_query = count_query.where(*install_date_conditions)
+    if date_conditions:
+        count_query = count_query.where(*date_conditions)
 
     # Apply stage-specific date filtering to count
     if current_stage:
@@ -1582,8 +1600,8 @@ async def get_fabs(
             stage_totals_query = stage_totals_query.where(installer_assignment_filter)
         if install_status_condition is not None:
             stage_totals_query = stage_totals_query.where(install_status_condition)
-        if install_date_conditions:
-            stage_totals_query = stage_totals_query.where(*install_date_conditions)
+        if date_conditions:
+            stage_totals_query = stage_totals_query.where(*date_conditions)
 
         # Apply stage-specific date filters (same as count_query)
         if current_stage == "pre_draft_review":
@@ -4531,6 +4549,16 @@ def _install_end_date_conditions(start: Optional[date], end: Optional[date]) -> 
     return conditions
 
 
+def _shop_est_date_conditions(start: Optional[date], end: Optional[date]) -> list:
+    """Filters on the shop's estimated completion date; FABs without one never match."""
+    conditions = []
+    if start:
+        conditions.append(sa.cast(Fab.shop_est_completion_date, sa.Date) >= start)
+    if end:
+        conditions.append(sa.cast(Fab.shop_est_completion_date, sa.Date) <= end)
+    return conditions
+
+
 def _sct_submitted_date_expr():
     """When the FAB last reached SCT: its draft, or a later completed revision."""
     revision_submitted = (
@@ -4640,13 +4668,26 @@ def _fab_list_order_by(sort_by: Optional[str], sort_dir: Optional[str], latest_t
     return order_by, columns[sort_by].joins
 
 
+def _fab_list_group_order(group_by: Optional[str], sort_by: Optional[str], sort_dir: Optional[str]) -> tuple:
+    """The ORDER BY that keeps each day's FABs together (``group_by``); it goes before the sort."""
+    if not group_by:
+        return ()
+    if group_by != "shop_est_completion_date":
+        raise HTTPException(status_code=400, detail="group_by must be 'shop_est_completion_date'")
+    day = sa.cast(Fab.shop_est_completion_date, sa.Date)
+    latest_day_first = sort_by == group_by and sort_direction(sort_dir) == "desc"
+    return ((day.desc() if latest_day_first else day.asc()).nulls_last(),)
+
+
 def _fab_list_ids_query(
     query, skip: int, limit: Optional[int], current_stage: Optional[str], latest_templating,
     needs_job_search: bool = False, needs_account_search: bool = False,
-    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(),
+    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(), group_order=(),
 ):
     """IDs of the FABs matching the list filters, in list order; ``limit=None`` returns them all."""
     page_query = select(Fab.id).select_from(Fab)
+    if group_order:
+        page_query = page_query.order_by(*group_order)
     if needs_job_search or needs_account_search or sort_by == "job_number_desc" or "job" in sort_joins:
         page_query = page_query.outerjoin(BusinessJob, Fab.job_id == BusinessJob.id)
     if needs_account_search or "account" in sort_joins:
@@ -4673,16 +4714,18 @@ def _fab_list_ids_query(
 def _paginate_fab_list_query(
     query, skip: int, limit: int, current_stage: Optional[str], latest_templating,
     needs_job_search: bool = False, needs_account_search: bool = False,
-    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(),
+    sort_by: Optional[str] = None, order_by: Optional[list] = None, sort_joins=(), group_order=(),
 ):
     """Select the requested FAB IDs before joining their detail records."""
     page = _fab_list_ids_query(
         query, skip, limit, current_stage, latest_templating,
         needs_job_search, needs_account_search,
-        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins,
+        sort_by=sort_by, order_by=order_by, sort_joins=sort_joins, group_order=group_order,
     ).subquery("fab_page")
     # Re-applying the list filters here made Postgres join every matching FAB before narrowing to the page.
     query = _fab_list_detail_select(latest_templating).where(Fab.id.in_(select(page.c.id)))
+    if group_order:
+        query = query.order_by(*group_order)
     if order_by:
         return query.order_by(*order_by).limit(limit)
     if sort_by in SORT_ORDERS:
@@ -6469,115 +6512,49 @@ async def _load_plans_for_fabs(db: AsyncSession, fab_ids: list[int]) -> dict[int
 
     return by_fab
 
-@router.get("/resurface-schedule", response_model=SuccessResponse[dict])
-async def get_resurface_schedule(
-    skip: int = Query(0, ge=0, description="Number of records to skip"),
-    limit: int = Query(100, ge=1, le=1000, description="Number of records to return"),
-    search: Optional[str] = Query(None, description="Search value"),
-    type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user)
-):
-    """
-    Get all FABs where:
-    - fab_type is RESURFACE
-    - shop_date_schedule is set (not null)
+def _resurface_plan_conditions(start: Optional[date] = None, end: Optional[date] = None) -> list:
+    """A FAB's resurfacing plans, optionally only those scheduled to start within the dates."""
+    conditions = [ShopCutPlan.planning_section_id == RESURFACING_SECTION_ID]
+    if start:
+        conditions.append(sa.cast(ShopCutPlan.scheduled_start_date, sa.Date) >= start)
+    if end:
+        conditions.append(sa.cast(ShopCutPlan.scheduled_start_date, sa.Date) <= end)
+    return conditions
 
-    Enriched with label fields for frontend display.
-    """
-    from sqlalchemy.orm import aliased
 
-    SalesUser = aliased(User)
-
-    total_shop_plan_count = (
-        select(func.count(ShopCutPlan.id))
+def _resurface_sort_columns(plan_date_start: Optional[date], plan_date_end: Optional[date]) -> dict:
+    """Columns the shop's Resurfacing Status sorts over the whole list."""
+    # The same dates the table shows: its first resurfacing plan, and the shop estimate or,
+    # without one, the day the last plan ends (see _coalesce_shop_est_completion_date).
+    first_plan_date = (
+        select(func.min(ShopCutPlan.scheduled_start_date))
+        .where(ShopCutPlan.fab_id == Fab.id, *_resurface_plan_conditions(plan_date_start, plan_date_end))
+        .scalar_subquery()
+    )
+    last_plan_end = (
+        select(func.max(func.coalesce(
+            ShopCutPlan.scheduled_end_date,
+            ShopCutPlan.scheduled_start_date + ShopCutPlan.estimated_hours * sa.literal_column("interval '1 hour'"),
+        )))
         .where(ShopCutPlan.fab_id == Fab.id)
         .scalar_subquery()
     )
-    completed_shop_plan_count = (
-        select(func.count(ShopCutPlan.id))
-        .where(
-            ShopCutPlan.fab_id == Fab.id,
-            func.coalesce(ShopCutPlan.work_percentage, 0) >= 100,
-        )
-        .scalar_subquery()
-    )
+    return {
+        **{
+            name: FAB_SORT_COLUMNS[name]
+            for name in ("fab_id", "fab_type", "job_no", "total_sq_ft", "pieces", "shop_date_schedule")
+        },
+        "plan_date": SortColumn(first_plan_date),
+        "shop_est_date": SortColumn(sa.cast(sa.case(
+            (Fab.shop_est_completion_date.isnot(None), Fab.shop_est_completion_date),
+            (Fab.shop_est_completion_cleared_at.isnot(None), None),
+            else_=last_plan_end,
+        ), sa.Date)),
+    }
 
-    base_query = (
-        select(
-            Fab,
-            BusinessJob.name.label("job_name"),
-            BusinessJob.job_number.label("job_number"),
-            Account.name.label("account_name"),
-            Account.account_number.label("account_number"),
-            SalesUser.first_name.label("sales_first_name"),
-            SalesUser.last_name.label("sales_last_name"),
-            StoneType.name.label("stone_type_name"),
-            StoneColor.name.label("stone_color_name"),
-            StoneThickness.thickness.label("stone_thickness_value"),
-            Edge.name.label("edge_name"),
-            Status.name.label("status_name"),
-        )
-        .select_from(Fab)
-        .outerjoin(BusinessJob, Fab.job_id == BusinessJob.id)
-        .outerjoin(Account, BusinessJob.account_id == Account.id)
-        .outerjoin(SalesUser, Fab.sales_person_id == SalesUser.id)
-        .outerjoin(StoneType, Fab.stone_type_id == StoneType.id)
-        .outerjoin(StoneColor, Fab.stone_color_id == StoneColor.id)
-        .outerjoin(StoneThickness, Fab.stone_thickness_id == StoneThickness.id)
-        .outerjoin(Edge, Fab.edge_id == Edge.id)
-        .outerjoin(Status, Fab.status_id == Status.value_id)
-        .where(
-            func.upper(sa.func.trim(Fab.fab_type)) == "RESURFACE",
-            Fab.shop_date_schedule.isnot(None),
-            # Keep FABs with no shop plans yet, or with at least one plan below 100%.
-            # Exclude FABs only when all related shop plans are fully complete.
-            or_(
-                total_shop_plan_count == 0,
-                completed_shop_plan_count < total_shop_plan_count,
-            ),
-        )
-    )
 
-    # Build search filter based on type (same behavior as get_fabs)
-    search_filter = None
-    if search and type:
-        if type == "fab_id":
-            search_filter = sa.cast(Fab.id, sa.String) == search
-        elif type == "job_number":
-            search_filter = job_number_search_condition(search)
-        elif type == "job_name":
-            search_filter = BusinessJob.name.ilike(f"%{search}%")
-        elif type == "account_name":
-            search_filter = Account.name.ilike(f"%{search}%")
-    else:
-        search_filter = None
-
-    if search_filter is not None:
-        base_query = base_query.where(search_filter)
-    elif search:
-        search_term = f"%{search}%"
-        base_query = base_query.where(
-            or_(
-                sa.cast(Fab.id, sa.String) == search,
-                BusinessJob.name.ilike(search_term),
-                BusinessJob.job_number == search,
-            )
-        )
-
-    total_result = await db.execute(
-        select(func.count()).select_from(base_query.subquery())
-    )
-    total = total_result.scalar() or 0
-
-    result = await db.execute(
-        base_query
-        .order_by(Fab.shop_date_schedule.asc(), Fab.id.desc())
-        .offset(skip)
-        .limit(limit)
-    )
-    rows = result.all()
-
+async def _resurface_rows(db: AsyncSession, rows) -> List[dict]:
+    """Resurface schedule rows as the dictionaries the list returns."""
     fab_ids = [row[0].id for row in rows if row[0] and row[0].id is not None]
     plans_map = await get_plans_map_for_fabs(db, fab_ids)
     notes_by_fab = await _batch_load_fab_notes(db, fab_ids)
@@ -6632,6 +6609,165 @@ async def get_resurface_schedule(
         fab_dict["shop_current_stage"] = _get_shop_current_stage(plans)
 
         data.append(fab_dict)
+
+    return data
+
+
+@router.get("/resurface-schedule", response_model=SuccessResponse[dict])
+async def get_resurface_schedule(
+    skip: int = Query(0, ge=0, description="Number of records to skip"),
+    limit: int = Query(100, ge=1, le=1000, description="Number of records to return"),
+    search: Optional[str] = Query(None, description="Search value"),
+    type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
+    fab_type: Optional[str] = Query(None, description="Filter by fab type"),
+    plan_date_start: Optional[date] = Query(None, description="Only FABs with a resurfacing plan scheduled to start on or after this date (YYYY-MM-DD)"),
+    plan_date_end: Optional[date] = Query(None, description="Only FABs with a resurfacing plan scheduled to start on or before this date (YYYY-MM-DD)"),
+    sort_by: Optional[str] = Query(None, description="Sort the whole list by a column: fab_id, fab_type, job_no, total_sq_ft, pieces, shop_date_schedule, shop_est_date, plan_date (with sort_dir). Without it: earliest office cut date first."),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with sort_by"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON: one line per resurfacing plan, as the table shows it"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user)
+):
+    """
+    Get all FABs where:
+    - fab_type is RESURFACE
+    - shop_date_schedule is set (not null)
+
+    Enriched with label fields for frontend display.
+    """
+    from sqlalchemy.orm import aliased
+
+    # Check the sort and export options before touching the list.
+    order_by = order_by_for(_resurface_sort_columns(plan_date_start, plan_date_end), sort_by, sort_dir, Fab.id)
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_set = fab_export_list("resurfacing_status")
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
+
+    SalesUser = aliased(User)
+
+    total_shop_plan_count = (
+        select(func.count(ShopCutPlan.id))
+        .where(ShopCutPlan.fab_id == Fab.id)
+        .scalar_subquery()
+    )
+    completed_shop_plan_count = (
+        select(func.count(ShopCutPlan.id))
+        .where(
+            ShopCutPlan.fab_id == Fab.id,
+            func.coalesce(ShopCutPlan.work_percentage, 0) >= 100,
+        )
+        .scalar_subquery()
+    )
+
+    base_query = (
+        select(
+            Fab,
+            BusinessJob.name.label("job_name"),
+            BusinessJob.job_number.label("job_number"),
+            Account.name.label("account_name"),
+            Account.account_number.label("account_number"),
+            SalesUser.first_name.label("sales_first_name"),
+            SalesUser.last_name.label("sales_last_name"),
+            StoneType.name.label("stone_type_name"),
+            StoneColor.name.label("stone_color_name"),
+            StoneThickness.thickness.label("stone_thickness_value"),
+            Edge.name.label("edge_name"),
+            Status.name.label("status_name"),
+        )
+        .select_from(Fab)
+        .outerjoin(BusinessJob, Fab.job_id == BusinessJob.id)
+        .outerjoin(Account, BusinessJob.account_id == Account.id)
+        .outerjoin(SalesUser, Fab.sales_person_id == SalesUser.id)
+        .outerjoin(StoneType, Fab.stone_type_id == StoneType.id)
+        .outerjoin(StoneColor, Fab.stone_color_id == StoneColor.id)
+        .outerjoin(StoneThickness, Fab.stone_thickness_id == StoneThickness.id)
+        .outerjoin(Edge, Fab.edge_id == Edge.id)
+        .outerjoin(Status, Fab.status_id == Status.value_id)
+        .where(
+            func.upper(sa.func.trim(Fab.fab_type)) == "RESURFACE",
+            Fab.shop_date_schedule.isnot(None),
+            # Keep FABs with no shop plans yet, or with at least one plan below 100%.
+            # Exclude FABs only when all related shop plans are fully complete.
+            or_(
+                total_shop_plan_count == 0,
+                completed_shop_plan_count < total_shop_plan_count,
+            ),
+        )
+    )
+
+    if fab_type:
+        base_query = base_query.where(Fab.fab_type.ilike(f"%{fab_type}%"))
+    if plan_date_start or plan_date_end:
+        base_query = base_query.where(Fab.id.in_(
+            select(ShopCutPlan.fab_id).where(*_resurface_plan_conditions(plan_date_start, plan_date_end))
+        ))
+
+    # Build search filter based on type (same behavior as get_fabs)
+    search_filter = None
+    if search and type:
+        if type == "fab_id":
+            search_filter = sa.cast(Fab.id, sa.String) == search
+        elif type == "job_number":
+            search_filter = job_number_search_condition(search)
+        elif type == "job_name":
+            search_filter = BusinessJob.name.ilike(f"%{search}%")
+        elif type == "account_name":
+            search_filter = Account.name.ilike(f"%{search}%")
+    else:
+        search_filter = None
+
+    if search_filter is not None:
+        base_query = base_query.where(search_filter)
+    elif search:
+        search_term = f"%{search}%"
+        base_query = base_query.where(
+            or_(
+                sa.cast(Fab.id, sa.String) == search,
+                BusinessJob.name.ilike(search_term),
+                BusinessJob.job_number == search,
+            )
+        )
+
+    total_result = await db.execute(
+        select(func.count()).select_from(base_query.subquery())
+    )
+    total = total_result.scalar() or 0
+
+    ordered_query = base_query.order_by(
+        *(order_by or (Fab.shop_date_schedule.asc(), Fab.id.desc()))
+    )
+
+    def lines(fabs: List[dict]) -> List[dict]:
+        return resurfacing_status_lines(fabs, plan_date_start, plan_date_end)
+
+    if export == "all":
+        ensure_within_export_limit(total)
+        rows = (await db.execute(ordered_query)).all()
+        export_rows = []
+        for start in range(0, len(rows), EXPORT_BATCH_SIZE):
+            export_rows += lines(await _resurface_rows(db, rows[start:start + EXPORT_BATCH_SIZE]))
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(export_rows)), skipped_columns,
+            row_count=len(export_rows),
+        )
+
+    rows = (await db.execute(ordered_query.offset(skip).limit(limit))).all()
+    data = await _resurface_rows(db, rows)
+
+    if export == "page":
+        page_rows = lines(data)
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(page_rows)), skipped_columns,
+            row_count=len(page_rows),
+        )
 
     return success_response(
         {
