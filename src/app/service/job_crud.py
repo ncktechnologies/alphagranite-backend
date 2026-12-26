@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import List, Optional
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import func
+from sqlalchemy import bindparam, func
 from fastapi import HTTPException
 
 from src.app.database.business_job import BusinessJob
@@ -152,9 +152,13 @@ def _job_filter_conditions(
     is_invoiced: Optional[bool] = None,
     account_name: Optional[str] = None,
     sales_person_id: Optional[int] = None,
+    job_ids: Optional[List[int]] = None,
 ) -> list:
     """The Manage Jobs filters, shared by the job list and its totals."""
     conditions = []
+    if job_ids is not None:
+        # Written into the statement: there can be more jobs than Postgres allows parameters.
+        conditions.append(BusinessJob.id.in_(bindparam("drill_job_ids", value=job_ids, expanding=True, literal_execute=True)))
     if sales_person_id is not None:
         conditions.append(BusinessJob.sales_person_id == sales_person_id)
     if account_id is not None:
@@ -232,6 +236,7 @@ async def get_jobs_project_value_total(
     need_to_invoice: Optional[bool] = None,
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
+    job_ids: Optional[List[int]] = None,
     account_name: Optional[str] = None,
     sales_person_id: Optional[int] = None,
 ) -> float:
@@ -242,7 +247,7 @@ async def get_jobs_project_value_total(
     )
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
-        sales_person_id=sales_person_id,
+        job_ids=job_ids, sales_person_id=sales_person_id,
     )
     if conditions:
         query = query.where(*conditions)
@@ -259,6 +264,7 @@ async def get_jobs(
     need_to_invoice: Optional[bool] = None,
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
+    job_ids: Optional[List[int]] = None,
     account_name: Optional[str] = None,
     sales_person_id: Optional[int] = None,
     sort_by: Optional[str] = None,
@@ -293,7 +299,7 @@ async def get_jobs(
 
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
-        sales_person_id=sales_person_id,
+        job_ids=job_ids, sales_person_id=sales_person_id,
     )
 
     if conditions:
@@ -369,6 +375,7 @@ async def get_job_ids(
     need_to_invoice: Optional[bool] = None,
     search: Optional[str] = None,
     is_invoiced: Optional[bool] = None,
+    job_ids: Optional[List[int]] = None,
     account_name: Optional[str] = None,
     sales_person_id: Optional[int] = None,
     sort_by: Optional[str] = None,
@@ -380,7 +387,7 @@ async def get_job_ids(
         .outerjoin(User, BusinessJob.sales_person_id == User.id)
     conditions = _job_filter_conditions(
         account_id, status_id, priority, need_to_invoice, search, is_invoiced, account_name,
-        sales_person_id=sales_person_id,
+        job_ids=job_ids, sales_person_id=sales_person_id,
     )
     if conditions:
         query = query.where(*conditions)
