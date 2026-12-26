@@ -12,6 +12,7 @@ from fastapi import UploadFile, HTTPException, status, Request
 from src.app.database.file import File
 from src.app.database.user import User
 from src.app.utils.helpers import app_now
+from src.app.service.pdf_clean_copy import remove_clean_copy, schedule_clean_copy
 
 
 class FileService:
@@ -126,6 +127,9 @@ class FileService:
         await db.commit()
         await db.refresh(db_file)
         
+        # A PDF's strip-merged copy is made in the background, ready for the first view.
+        schedule_clean_copy(full_path)
+
         # Get base URL from request or settings
         base_url = FileService.get_base_url(request)
         return FileService._serialize_file(db_file, base_url)
@@ -208,6 +212,7 @@ class FileService:
         except Exception:
             # Continue even if file deletion fails
             pass
+        remove_clean_copy(full_path)
         
         # Delete file from database
         await db.delete(file)
