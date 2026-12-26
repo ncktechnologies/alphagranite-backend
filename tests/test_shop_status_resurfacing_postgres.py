@@ -4,15 +4,17 @@ Needs a throwaway Postgres (FAB_LIST_TEST_DATABASE_URL), like the other list tes
 """
 import csv
 import io
+import json
 from datetime import date, datetime, timedelta
 
 import pytest
 import pytest_asyncio
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from sqlmodel import SQLModel
 
 from src.app.database.fab import Fab
+from src.app.routers import reports
 from src.app.utils.helpers import APP_TIMEZONE_NAME
 from tests.test_fab_list_export_postgres import DATABASE_URL
 from tests.test_shop_planning_export_postgres import ACTIVE, ANNA, FAB_COUNT, NOW, _plan, api  # noqa: F401
@@ -123,6 +125,16 @@ async def test_shop_status_page_export_and_refusals(api):  # noqa: F811
     assert sum(1 for row in rows[1:] if row[0]) == 5
     refused = await api.get("/api/v1/fabs", params={"current_stage": "shop", "group_by": "revenue"})
     assert refused.status_code == 400 and "group_by" in refused.json()["detail"]
+
+
+async def test_shop_status_report_lists_its_stages(api):  # noqa: F811
+    engine = create_async_engine(DATABASE_URL)
+    async with AsyncSession(engine) as session:
+        response = await reports.get_owner_shop_status_report(start_date=None, end_date=None, db=session, current_user=object())
+    await engine.dispose()
+    report = json.loads(response.body)["data"]
+    assert len(report["stage_status"]) == report["summary"]["stage_count"] > 1
+    assert all(stage["fab_count"] > 0 for stage in report["stage_status"])
 
 
 # ---- Resurfacing Status ----

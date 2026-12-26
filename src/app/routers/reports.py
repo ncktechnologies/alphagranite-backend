@@ -3260,6 +3260,7 @@ async def get_owner_shop_status_report(
                 "end_date": end_date.isoformat() if end_date else None,
             },
             "summary": summary,
+            "stage_status": stage_status,
         },
         "Owner shop status report generated",
     )
