@@ -23,4 +23,10 @@ class AuditTrail(SQLModel, table=True):
     device_id: Optional[str] = Field(default=None, max_length=255)
     ip_address: Optional[str] = Field(default=None, max_length=45)
     browser: Optional[str] = Field(default=None, max_length=255)
+    # Who did it, as it was at the time (a user can change department or role later).
+    department: Optional[str] = Field(default=None, max_length=255)
+    role: Optional[str] = Field(default=None, max_length=255)
+    # The FAB this change belongs to, also for rows on other tables (schedules, plans, revisions),
+    # so one FAB's activity timeline is a single indexed lookup.
+    fab_id: Optional[int] = Field(default=None, index=True)
     created_at: datetime = Field(default_factory=app_now)
