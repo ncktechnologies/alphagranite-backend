@@ -8,8 +8,8 @@ Sources:
   shop plans, revisions, cost of stone, delete/archive/restore);
 * holds from before holds were recorded, read from the request log (the same
   fallback the "On hold by" banner uses);
-* stage completion dates stored on the FAB itself (they cover the stage steps
-  that do not write audit entries);
+* stage completion dates stored on the FAB itself (they cover the stage steps from
+  before those wrote audit entries);
 * timer sessions (drafting, CNC, final programming, SlabSmith, shop, install,
   templating and shop plan timers);
 * notes (FAB notes per stage and shop notes).
@@ -37,7 +37,8 @@ from src.app.database.shop_notes import ShopNotes
 from src.app.database.slab_smith import SlabSmithSession
 from src.app.database.templater_job_timer_session import TemplaterJobTimerSession
 from src.app.database.user import User
-from src.app.service import audit, audit_log, fab_hold
+from src.app.service import audit, audit_log, audit_names, fab_hold
+from src.app.service.audit_names import duration_text
 from src.app.utils.helpers import to_app_tz
 
 # Event types, in the order the filter chips show them.
@@ -51,13 +52,16 @@ TYPE_COST = "cost"
 TYPE_REMOVAL = "removal"
 TYPE_TIMER = "timer"
 TYPE_NOTE = "note"
+TYPE_FILE = "file"
 TYPE_CREATED = "created"
 EVENT_TYPES = (
     TYPE_HOLD, TYPE_STAGE, TYPE_CHANGE, TYPE_SCHEDULE, TYPE_SHOP_PLAN, TYPE_REVISION, TYPE_COST,
-    TYPE_REMOVAL, TYPE_TIMER, TYPE_NOTE, TYPE_CREATED,
+    TYPE_REMOVAL, TYPE_TIMER, TYPE_NOTE, TYPE_FILE, TYPE_CREATED,
 )
 
 _REMOVAL_OPERATIONS = {"fab_delete", "fab_archive", "fab_restore"}
+# The timeline reads these from the timer sessions and the notes themselves.
+_SHOWN_FROM_SOURCE = ("timer_", "fab_note_create")
 _OPERATION_PREFIX_TYPES = (
     ("shop_plan", TYPE_SHOP_PLAN),
     ("shop_revision", TYPE_REVISION),
@@ -70,6 +74,15 @@ _OPERATION_PREFIX_TYPES = (
     ("shop_est_completion", TYPE_SCHEDULE),
     ("cut_list", TYPE_SCHEDULE),
     ("final_programming", TYPE_SCHEDULE),
+    ("drafting_assign", TYPE_SCHEDULE),
+    ("cnc_assign", TYPE_SCHEDULE),
+    ("slabsmith_assign", TYPE_SCHEDULE),
+    ("wj_", TYPE_SCHEDULE),
+    ("resurface_scheduling", TYPE_SCHEDULE),
+    ("sct_revision", TYPE_REVISION),
+    ("work_log", TYPE_TIMER),
+    ("fab_note", TYPE_NOTE),
+    ("file_", TYPE_FILE),
 )
 
 # Stage completion dates kept on the FAB row: (column, what it means).
@@ -114,25 +127,12 @@ def _type_of_audit_entry(entry: AuditTrail) -> str:
     if operation == "fab_create":
         return TYPE_CREATED
     changed = entry.changed_fields if isinstance(entry.changed_fields, list) else []
-    if operation == audit.FAB_STAGE_CHANGE or (entry.activity_table_name == audit.FAB_TABLE and "current_stage" in changed):
+    if operation == audit.FAB_STAGE_CHANGE or "current_stage" in changed:
         return TYPE_STAGE
     for prefix, event_type in _OPERATION_PREFIX_TYPES:
         if operation.startswith(prefix):
             return event_type
     return TYPE_CHANGE
-
-
-def duration_text(seconds: Optional[int]) -> Optional[str]:
-    """``4800`` -> "1 h 20 min"."""
-    if seconds is None or seconds < 0:
-        return None
-    minutes = int(round(seconds / 60))
-    if minutes < 1:
-        return "under a minute"
-    hours, minutes = divmod(minutes, 60)
-    if hours and minutes:
-        return f"{hours} h {minutes} min"
-    return f"{hours} h" if hours else f"{minutes} min"
 
 
 def _event(at: Optional[datetime], user_id: Optional[int], event_type: str, summary: str,
@@ -151,11 +151,14 @@ def _event(at: Optional[datetime], user_id: Optional[int], event_type: str, summ
     }
 
 
-def _audit_events(entries: Iterable[AuditTrail], show_values: bool) -> list[dict[str, Any]]:
+def _audit_events(entries: Iterable[AuditTrail], show_values: bool,
+                  names: Optional[audit_names.Names] = None) -> list[dict[str, Any]]:
     events = []
     for entry in entries:
+        if (entry.operation or "").startswith(_SHOWN_FROM_SOURCE):
+            continue
         event_type = _type_of_audit_entry(entry)
-        changes = audit_log.changes_of(entry)
+        changes = audit_log.changes_of(entry, names)
         context = audit_log.context_of(entry)
         details: dict[str, Any] = {
             "source": "audit",
@@ -184,7 +187,8 @@ def _audit_events(entries: Iterable[AuditTrail], show_values: bool) -> list[dict
             details["to_stage"] = new_values.get("current_stage")
             details["from_stage_label"] = audit.stage_label(old_values.get("current_stage"))
             details["to_stage_label"] = audit.stage_label(new_values.get("current_stage"))
-            if entry.operation != audit.FAB_STAGE_CHANGE and "current_stage" in new_values:
+            moved = details["from_stage_label"] != details["to_stage_label"]
+            if entry.operation != audit.FAB_STAGE_CHANGE and "current_stage" in new_values and moved:
                 summary = f"{summary} (moved from {details['from_stage_label']} to {details['to_stage_label']})"
         elif event_type == TYPE_REMOVAL and isinstance(entry.new_values, dict):
             details["reason"] = entry.new_values.get("reason")
@@ -216,11 +220,17 @@ def _legacy_hold_events(requests: Iterable[AuditTrail], first_recorded: Optional
     return events
 
 
-def _milestone_events(fab: Fab) -> list[dict[str, Any]]:
+def _milestone_events(fab: Fab, entries: Iterable[AuditTrail]) -> list[dict[str, Any]]:
+    # A date set by a recorded change is already on the timeline, with who did it.
+    recorded = {
+        (column, entry.new_values.get(column))
+        for entry in entries if isinstance(entry.new_values, dict)
+        for column, _ in _FAB_MILESTONES
+    }
     events, seen = [], set()
     for column, label in _FAB_MILESTONES:
         at = getattr(fab, column, None)
-        if at is None or (label, at) in seen:
+        if at is None or (label, at) in seen or (column, audit.json_safe(at)) in recorded:
             continue
         seen.add((label, at))
         events.append(_event(at, None, TYPE_STAGE, label, {"source": "fab_dates", "field": column},
@@ -343,9 +353,10 @@ async def fab_timeline(
     )).scalars().all()
     recorded_holds = [entry.created_at for entry in entries if (entry.operation or "") in fab_hold.HOLD_OPERATIONS]
 
-    events = _audit_events(entries, show_values)
+    names = await audit_names.load(db, entries) if show_values else None
+    events = _audit_events(entries, show_values, names)
     events += _legacy_hold_events(hold_requests, min(recorded_holds) if recorded_holds else None)
-    events += _milestone_events(fab)
+    events += _milestone_events(fab, entries)
     events += await _timer_events(db, fab_id)
     events += await _note_events(db, fab_id)
     if not any(event and event["type"] == TYPE_CREATED for event in events):

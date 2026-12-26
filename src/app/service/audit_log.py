@@ -28,6 +28,7 @@ from src.app.database.permission import Permission
 from src.app.database.role_permission import RolePermission
 from src.app.database.user import User
 from src.app.database.user_role import UserRole
+from src.app.service import audit_names
 from src.app.utils.helpers import to_app_tz
 
 # Roles & Permissions entry ("audit.view" in the SOW): Read on this action menu.
@@ -175,12 +176,32 @@ def apply_sort(query, sort_by: Optional[str], sort_dir: Optional[str]):
     return query.order_by(*order)
 
 
-def changes_of(entry: AuditTrail) -> list[dict[str, Any]]:
-    """The before/after table of an entry: one ``{field, old, new}`` per changed field."""
+# Which row and which FAB: an added or deleted record lists them, but the entry already says so.
+_ROW_FIELDS = {"id", "fab_id"}
+# Ids saved next to the name they stand for, or shown as the entry's linked job.
+_HIDDEN_CONTEXT = {"redo_department", "redo_requested_by", "job_id"}
+
+
+def changes_of(entry: AuditTrail, names: Optional[audit_names.Names] = None) -> list[dict[str, Any]]:
+    """The before/after table of an entry: one ``{field, old, new}`` per changed field.
+
+    With ``names``, a value staff know by another name also has it (``old_text``, ``new_text``).
+    """
     old_values = entry.old_values if isinstance(entry.old_values, dict) else {}
     new_values = entry.new_values if isinstance(entry.new_values, dict) else {}
     fields = entry.changed_fields if isinstance(entry.changed_fields, list) else []
-    return [{"field": field, "old": old_values.get(field), "new": new_values.get(field)} for field in fields]
+    if entry.old_values is None or entry.new_values is None:
+        fields = [field for field in fields if field not in _ROW_FIELDS]
+    changes = []
+    for field in fields:
+        change = {"field": field, "old": old_values.get(field), "new": new_values.get(field)}
+        if names is not None:
+            for side in ("old", "new"):
+                text = names.text(field, change[side], entry.activity_table_name)
+                if text is not None:
+                    change[f"{side}_text"] = text
+        changes.append(change)
+    return changes
 
 
 def context_of(entry: AuditTrail) -> dict[str, Any]:
@@ -190,7 +211,7 @@ def context_of(entry: AuditTrail) -> dict[str, Any]:
     fields = set(entry.changed_fields) if isinstance(entry.changed_fields, list) else set()
     if not fields:
         return {}
-    return {key: value for key, value in entry.new_values.items() if key not in fields}
+    return {key: value for key, value in entry.new_values.items() if key not in fields | _HIDDEN_CONTEXT}
 
 
 async def department_names(db: AsyncSession) -> dict[int, str]:
@@ -214,9 +235,12 @@ def user_display_name(user: Optional[User]) -> Optional[str]:
     return f"{user.first_name or ''} {user.last_name or ''}".strip() or user.username or None
 
 
-def extra_fields(entry: AuditTrail, actor: Optional[User], departments: dict[int, str]) -> dict[str, Any]:
+def extra_fields(entry: AuditTrail, actor: Optional[User], departments: dict[int, str],
+                 names: Optional[audit_names.Names] = None) -> dict[str, Any]:
     """Fields added to each audit record for the Audit Log page."""
     department, is_current = department_of(entry, actor, departments)
+    names = names or audit_names.Names()
+    context = context_of(entry)
     return {
         "entry_type": entry_type_of(entry),
         "user_name": user_display_name(actor) or ("System" if not entry.user_id else None),
@@ -225,8 +249,10 @@ def extra_fields(entry: AuditTrail, actor: Optional[User], departments: dict[int
         "role": entry.role,
         "record_id": entry.record_id,
         "fab_id": entry.fab_id,
-        "changes": changes_of(entry),
-        "context": context_of(entry),
+        "changes": changes_of(entry, names),
+        "context": context,
+        "context_text": {key: text for key, value in context.items()
+                         if (text := names.text(key, value, entry.activity_table_name)) is not None},
     }
 
 
@@ -310,18 +336,22 @@ def _change_text(value: Any) -> str:
         return "(empty)"
     if isinstance(value, bool):
         return "Yes" if value else "No"
+    if isinstance(value, list):
+        return ", ".join(_change_text(item) for item in value)
     return str(value)
 
 
-def changes_text(entry: AuditTrail) -> str:
+def changes_text(entry: AuditTrail, names: Optional[audit_names.Names] = None) -> str:
     """"total_sqft: 40.0 -> 55.5; notes: (empty) -> Rush" for the Changes column."""
     return "; ".join(
-        f"{change['field']}: {_change_text(change['old'])} -> {_change_text(change['new'])}"
-        for change in changes_of(entry)
+        f"{change['field']}: {_change_text(change.get('old_text', change['old']))}"
+        f" -> {_change_text(change.get('new_text', change['new']))}"
+        for change in changes_of(entry, names)
     )
 
 
-def csv_line_for(entry: AuditTrail, actor: Optional[User], departments: dict[int, str]) -> str:
+def csv_line_for(entry: AuditTrail, actor: Optional[User], departments: dict[int, str],
+                 names: Optional[audit_names.Names] = None) -> str:
     """One CSV line per audit entry, in the column order of ``CSV_HEADER``."""
     department, _ = department_of(entry, actor, departments)
     created = to_app_tz(entry.created_at)
@@ -335,7 +365,7 @@ def csv_line_for(entry: AuditTrail, actor: Optional[User], departments: dict[int
         entry.record_id,
         entry.fab_id,
         entry.activity_message,
-        changes_text(entry),
+        changes_text(entry, names),
     ])
 
 
@@ -358,7 +388,8 @@ async def stream_csv(db: AsyncSession, query, batch_size: int = CSV_BATCH_SIZE) 
         if actor_ids:
             users = (await db.execute(select(User).where(User.id.in_(actor_ids)))).scalars().all()
             actors = {user.id: user for user in users}
-        yield "".join(csv_line_for(entry, actors.get(entry.user_id), departments) for entry in entries)
+        names = await audit_names.load(db, entries)
+        yield "".join(csv_line_for(entry, actors.get(entry.user_id), departments, names) for entry in entries)
         if len(entries) < batch_size:
             return
         offset += batch_size

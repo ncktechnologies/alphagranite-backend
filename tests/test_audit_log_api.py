@@ -37,6 +37,7 @@ from src.app.database.status import Status
 from src.app.database.templater_job_timer_session import TemplaterJobTimerSession
 from src.app.database.user import User
 from src.app.database.user_role import UserRole
+from src.app.database.work_station import WorkStation
 from src.app.middleware import jwt_auth
 from src.app.routers import audit_trails as audit_trails_router
 from src.app.routers import fab_activity as fab_activity_router
@@ -52,7 +53,7 @@ TABLES = [
     Status, Department, User, Role, UserRole, ActionMenu, Permission, RolePermission, AuditTrail, BusinessJob, Fab,
     FabNotes, ShopNotes, ShopCutPlan, ShopCutPlanTimerSession, DraftingSession, CNCDraftingSession,
     FinalProgrammingSession, SlabSmithSession, OperatorJobTimerSession, InstallerJobTimerSession,
-    TemplaterJobTimerSession,
+    TemplaterJobTimerSession, WorkStation,
 ]
 
 
@@ -154,6 +155,7 @@ def _seed(sync):
         "stone_color_id": 1, "stone_thickness_id": 1, "edge_id": 1, "total_sqft": 40.0, "created_by": ADMIN,
         "created_at": _hours(-72), "current_stage": "sales_ct", "status_id": status_id, **extra}
     ins(Fab, [fab(FAB, draft_completed_date=_hours(5.5)), fab(OTHER_FAB), fab(ARCHIVED_FAB, status_id=6)])
+    ins(WorkStation, [{"id": 1, "name": "Saw 1", "status_id": 1}])
     ins(AuditTrail, AUDIT_ROWS)
     ins(FabNotes, [{"id": 1, "fab_id": FAB, "stage": "drafting", "note": "Customer wants a farmhouse sink",
                     "created_by": CAD_USER, "created_at": _hours(2.5)},
@@ -307,8 +309,10 @@ async def test_each_record_carries_who_department_role_and_a_before_after_table(
     assert (record["user_name"], record["department"], record["department_is_current"], record["role"]) == (
         "Sam Shop", "Shop", False, "Shop Lead")
     assert (record["entry_type"], record["fab_id"], record["record_id"], record["table"]) == ("change", FAB, FAB, "fabs")
-    assert record["changes"] == [{"field": "status_id", "old": 1, "new": 0}]
+    assert record["changes"] == [
+        {"field": "status_id", "old": 1, "new": 0, "old_text": "Active", "new_text": "On hold"}]
     assert record["context"] == {"reason": "Waiting on customer sink", "current_stage": "drafting"}
+    assert record["context_text"] == {"current_stage": "Drafting"}
     # What older clients read is still there.
     assert record["actor"]["full_name"] == "Sam Shop" and record["message"].startswith("FAB 100 put on hold")
     assert record["manipulated_data"]["changed_fields"] == ["status_id"]
@@ -405,7 +409,7 @@ async def test_csv_respects_filters_and_sort_and_spells_out_the_change(api):
         "Action": "fab_update", "Area": "fabs", "Record ID": "100", "FAB ID": "100", "Summary": "FAB 100 updated",
         "Changes": "total_sqft: 40.0 -> 55.5; revenue: 1000.0 -> 1500.0",
     }
-    assert dict(zip(header, rows[1]))["Changes"] == "current_stage: drafting -> sales_ct; next_stage: sales_ct -> cut_list"
+    assert dict(zip(header, rows[1]))["Changes"] == "current_stage: Drafting -> SCT; next_stage: SCT -> Cut List"
 
 
 async def test_csv_with_no_matching_rows_is_just_the_header(api):
