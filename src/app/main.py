@@ -68,6 +68,7 @@ from src.app.routers import reports
 from src.app.routers import report_corrections
 from src.app.routers import audit_trails, fab_activity
 from src.app.routers import preferences
+from src.app.routers import report_drill
 from src.app.service.monthly_end_of_month_status_report import start_monthly_status_report_scheduler
 from src.app.service.monthly_end_of_month_status_report import stop_monthly_status_report_scheduler
 from src.app.service.hcp_payroll_ingestion import start_hcp_payroll_scheduler
@@ -324,6 +325,7 @@ app.include_router(job_fab_listing.router, prefix="/api/v1", tags=["Job Fab List
 app.include_router(cnc.router, prefix="/api/v1", tags=["CNC Drafting"])
 app.include_router(reports.router, prefix="/api/v1", tags=["Reports"])
 app.include_router(report_corrections.router, prefix="/api/v1", tags=["Reports"])
+app.include_router(report_drill.router, prefix="/api/v1")
 app.include_router(mcp.router, prefix="/api/v1", tags=["MCP"])
 app.include_router(audit_trails.router, prefix="/api/v1", tags=["Audit Trails"])
 app.include_router(preferences.router, prefix="/api/v1")

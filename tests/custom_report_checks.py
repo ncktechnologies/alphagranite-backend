@@ -16,6 +16,7 @@ from src.app.custom_reports.data_sets import DATA_SETS
 from src.app.custom_reports.templates import TEMPLATES
 from src.app.routers import completed_work_report, fab_time_reports, reports
 from src.app.service.fab_timeline import TimelineFilters
+from src.app.service.report_drill import without_drills
 
 BY_KEY = {template.key: template for template in TEMPLATES}
 ALL_ACCESS = {
@@ -31,7 +32,7 @@ async def endpoint(function: Callable, db, user, **given) -> dict:
         values[name] = given.get(name, default.default if isinstance(default, Param) else None)
     values.update({"db": db, "current_user": user})
     answer = await function(**values)
-    return (json.loads(answer.body) if hasattr(answer, "body") else answer)["data"]
+    return without_drills((json.loads(answer.body) if hasattr(answer, "body") else answer)["data"])
 
 
 async def template(key: str, db, user, first: date, last: date, extra: Optional[list] = None) -> tuple[list[dict], dict]:

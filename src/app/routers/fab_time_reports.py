@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import csv
 import io
-from datetime import date
+from dataclasses import asdict
+from datetime import date, datetime
 from typing import Callable, Iterable, Optional, Sequence
 
 from fastapi import APIRouter, Depends, Query
@@ -33,6 +34,7 @@ from src.app.service.fab_timeline import (
     TimelineFilters,
     load_fab_timelines,
 )
+from src.app.service.report_drill import ReportFigures, period_text, read_bool, register_report
 from src.app.utils.helpers import app_now, error_response, success_response
 from src.app.utils.permissions import PermissionChecker
 
@@ -275,6 +277,39 @@ async def get_time_in_stage_report(
     _ = current_user
     stage_key = _checked_stage(stage)
     now = app_now()
+    rows, figures = await _time_in_stage(db, filters, stage_key, side, now)
+
+    if format == "csv":
+        return _time_in_stage_csv(rows)
+
+    return success_response(
+        {
+            "title": "Time in Stage",
+            "day_rule": DAY_RULE,
+            "generated_at": now.isoformat(timespec="seconds"),
+            "filters": _filters_echo(filters, stage=stage_key, side=side),
+            "stages": _stage_catalogue(),
+            "summary": summarize_time_in_stage(rows),
+            "summary_drills": figures.drills(fab_count="fabs", fabs_over_target="over_target"),
+            "series": time_in_stage_series(rows),
+            "total": len(rows),
+            "truncated": len(rows) > limit,
+            "rows": rows[:limit],
+        },
+        "Time in stage report generated",
+    )
+
+
+def _report_figures(report: str, filters: TimelineFilters, **extra) -> ReportFigures:
+    dates = "Shop completion" if filters.date_basis == "shop_completion" else "FABs created"
+    has_dates = filters.start_date or filters.end_date
+    period = f"{dates} {period_text(filters.start_date, filters.end_date)}" if has_dates else "All dates"
+    return ReportFigures(report, period, **asdict(filters), **extra)
+
+
+async def _time_in_stage(
+    db: AsyncSession, filters: TimelineFilters, stage_key: Optional[str], side: Optional[str], now: datetime
+) -> tuple[list[dict], ReportFigures]:
     timelines = await load_fab_timelines(db, filters, now)
     targets = await sla_delays.load_sla_targets(db)
 
@@ -289,24 +324,13 @@ async def get_time_in_stage_report(
         over_sla = sum(1 for check in sla_delays.check_timeline(timeline, targets) if check.breached)
         rows.append(time_in_stage_row(timeline, over_sla))
 
-    if format == "csv":
-        return _time_in_stage_csv(rows)
-
-    return success_response(
-        {
-            "title": "Time in Stage",
-            "day_rule": DAY_RULE,
-            "generated_at": now.isoformat(timespec="seconds"),
-            "filters": _filters_echo(filters, stage=stage_key, side=side),
-            "stages": _stage_catalogue(),
-            "summary": summarize_time_in_stage(rows),
-            "series": time_in_stage_series(rows),
-            "total": len(rows),
-            "truncated": len(rows) > limit,
-            "rows": rows[:limit],
-        },
-        "Time in stage report generated",
-    )
+    figures = _report_figures("time-in-stage", filters, stage=stage_key, side=side)
+    where = f" with time in {STAGE_BY_KEY[stage_key].label}" if stage_key else f" with time on the {SIDE_LABELS[side]}" if side else ""
+    figures.define("fabs", f"FABs{where}")
+    figures.define("over_target", f"FABs{where} with a stage over its SLA target")
+    figures.add("fabs", [row["fab_id"] for row in rows])
+    figures.add("over_target", [row["fab_id"] for row in rows if row["over_sla_stages"] > 0])
+    return rows, figures
 
 
 @router.get("/time-in-stage/fabs/{fab_id}")
@@ -411,17 +435,7 @@ async def get_sla_delays_report(
     _ = current_user
     stage_key = _checked_stage(stage)
     now = app_now()
-    timelines = await load_fab_timelines(db, filters, now)
-    targets = await sla_delays.load_sla_targets(db)
-
-    checks = []
-    for timeline in timelines:
-        for check in sla_delays.check_timeline(timeline, targets, exclude_hold_days):
-            if stage_key is not None and check.interval.stage != stage_key:
-                continue
-            if side is not None and check.interval.side != side:
-                continue
-            checks.append(check)
+    checks, targets, figures = await _sla_delays(db, filters, stage_key, side, exclude_hold_days, now)
 
     build_rows, csv_columns = _SLA_LEVELS[level]
     rows = build_rows(checks) if level == "fab" else build_rows(checks, include_on_time)
@@ -450,6 +464,13 @@ async def get_sla_delays_report(
             "stages": _stage_catalogue(),
             "stages_without_target": sla_delays.stages_without_target(targets),
             "summary": sla_delays.summarize(checks),
+            # At job level the rows are jobs, so the figures open Manage Jobs.
+            "summary_drills": {
+                name: figures.drill(figure, "jobs" if level == "job" else "fabs")
+                for name, figure in (
+                    ("fabs_measured", "checked"), ("fabs_breached", "breached"), ("breached_stages", "breached_stages"),
+                )
+            },
             "series": sla_delays.build_series(checks, now),
             "total": len(rows),
             "truncated": len(rows) > limit,
@@ -457,3 +478,62 @@ async def get_sla_delays_report(
         },
         "SLA delays report generated",
     )
+
+
+async def _sla_delays(
+    db: AsyncSession, filters: TimelineFilters, stage_key: Optional[str], side: Optional[str], exclude_hold_days: bool,
+    now: datetime,
+) -> tuple[list[sla_delays.StageCheck], sla_delays.SlaTargets, ReportFigures]:
+    timelines = await load_fab_timelines(db, filters, now)
+    targets = await sla_delays.load_sla_targets(db)
+
+    checks = []
+    for timeline in timelines:
+        for check in sla_delays.check_timeline(timeline, targets, exclude_hold_days):
+            if stage_key is not None and check.interval.stage != stage_key:
+                continue
+            if side is not None and check.interval.side != side:
+                continue
+            checks.append(check)
+
+    figures = _report_figures("sla-delays", filters, stage=stage_key, side=side, exclude_hold_days=exclude_hold_days)
+    where = f" in {STAGE_BY_KEY[stage_key].label}" if stage_key else f" on the {SIDE_LABELS[side]}" if side else ""
+    figures.define("checked", f"FABs checked against SLA targets{where}")
+    figures.define("breached", f"FABs over SLA{where}")
+    figures.define(
+        "breached_stages", f"Stages over SLA{where}", ("stage", "stages"),
+        "A FAB is counted once for each of its stages over SLA.",
+    )
+    breaches = [check.timeline.facts.fab_id for check in checks if check.breached]
+    figures.add("checked", {check.timeline.facts.fab_id for check in checks})
+    figures.add("breached", set(breaches))
+    figures.add("breached_stages", breaches)
+    return checks, targets, figures
+
+
+async def _time_in_stage_figures(
+    db: AsyncSession, stage: Optional[str] = None, side: Optional[str] = None, **filters
+) -> ReportFigures:
+    return (await _time_in_stage(db, TimelineFilters(**filters), _checked_stage(stage), side, app_now()))[1]
+
+
+async def _sla_delays_figures(
+    db: AsyncSession, stage: Optional[str] = None, side: Optional[str] = None, exclude_hold_days: bool = False, **filters
+) -> ReportFigures:
+    return (await _sla_delays(
+        db, TimelineFilters(**filters), _checked_stage(stage), side, exclude_hold_days, app_now()
+    ))[2]
+
+
+_FILTER_PARAMS = {
+    "start_date": date.fromisoformat, "end_date": date.fromisoformat, "date_basis": str, "account_id": int,
+    "job_id": int, "job_number": str, "fab_id": int, "fab_type": str, "stage": str, "side": str,
+}
+register_report(
+    "time-in-stage", title="Time in Stage", build=_time_in_stage_figures, params=_FILTER_PARAMS,
+    permission=TIME_IN_STAGE_PERMISSION,
+)
+register_report(
+    "sla-delays", title="SLA Delays", build=_sla_delays_figures,
+    params={**_FILTER_PARAMS, "exclude_hold_days": read_bool}, permission=SLA_DELAYS_PERMISSION,
+)
