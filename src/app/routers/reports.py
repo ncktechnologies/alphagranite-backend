@@ -42,6 +42,7 @@ from src.app.interface.generated_schemas import CNCDrafting, CostOfStone, CutLis
 from src.app.interface.response_wrappers import SuccessResponse, success_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers.completed_work_report import original_drafter_names
+from src.app.routers.report_corrections import REDOS_REPORT_MENU, record_report_correction, require_report_write
 from src.app.routers.fabs import CUT_PLAN_NAMES, CUT_SAW_PLAN_NAMES, CUT_WJ_PLAN_NAMES, FAB_STAGES, PUNCHOUT_REDIRECT_FAB_TYPES, _active_shop_cut_plan_visibility_filter, _cut_plan_key_expr, _get_shop_current_stage, _pending_cnc_widget_filter, _stage_filter_condition
 from src.app.service.business_days import business_days_between, business_days_between_count_partial_day_as_full
 from src.app.service.hcp_payroll_ingestion import pay_period_for_pull
@@ -315,8 +316,13 @@ async def patch_redo_record(
     patch: RedoPatchRequest,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    _editor: User = Depends(require_report_write(REDOS_REPORT_MENU, "Redos")),
 ):
-    """Update editable AG Redo row fields by FAB/redo id."""
+    """Update editable AG Redo row fields by FAB/redo id.
+
+    Needs Write access to the Redos report. Whatever changes (department, reason, person,
+    cost, sq ft, pieces) is written to the audit trail with its old and new value.
+    """
     if all(
         value is None
         for value in [
@@ -338,6 +344,10 @@ async def patch_redo_record(
         raise error_response("Record is not an AG redo FAB", 400)
 
     now = app_now()
+    before = _redo_audit_snapshot(fab)
+    new_department_name: Optional[str] = None
+    new_person_name: Optional[str] = None
+    old_total_cost: Optional[str] = None
 
     if patch.no_of_pieces is not None:
         fab.no_of_pieces = patch.no_of_pieces
@@ -352,12 +362,17 @@ async def patch_redo_record(
         else:
             department_row = (
                 await db.execute(
-                    select(Department.id).where(func.lower(Department.name) == normalized_department.lower()).limit(1)
+                    select(Department.id, Department.name)
+                    .where(func.lower(Department.name) == normalized_department.lower())
+                    .limit(1)
                 )
             ).first()
             if department_row is None:
-                raise error_response("Department not found", 400)
+                raise error_response(
+                    f"There is no department called \"{normalized_department}\". Choose one from the list.", 422
+                )
             fab.redo_department = int(department_row[0])
+            new_department_name = department_row[1]
     if patch.person_name is not None:
         normalized_person_name = patch.person_name.strip()
         if not normalized_person_name:
@@ -367,6 +382,7 @@ async def patch_redo_record(
             if user is None:
                 raise error_response("Person not found", 400)
             fab.redo_requested_by = int(user.id)
+            new_person_name = normalized_person_name
     if patch.reason is not None:
         normalized_reason = patch.reason.strip()
         if normalized_reason:
@@ -396,6 +412,8 @@ async def patch_redo_record(
             )
             db.add(cost_record)
             await db.flush()
+        else:
+            old_total_cost = cost_record.total_cost
 
         if patch.cost_per_sqft is not None:
             cost_record.cost_per_sqft = f"{patch.cost_per_sqft:.2f}"
@@ -430,6 +448,44 @@ async def patch_redo_record(
     fab.updated_at = now
     fab.updated_by = current_user.id
 
+    after = _redo_audit_snapshot(fab)
+    old_values: dict = {}
+    new_values: dict = {}
+    for field in ("no_of_pieces", "sqft", "cost_per_sqft"):
+        if before[field] != after[field]:
+            old_values[field], new_values[field] = before[field], after[field]
+    if patch.total_cost is not None and cost_record is not None and old_total_cost != cost_record.total_cost:
+        old_values["total_cost"], new_values["total_cost"] = old_total_cost, cost_record.total_cost
+    if before["redo_department"] != after["redo_department"]:
+        old_values["department"] = await _redo_department_name(db, before["redo_department"])
+        old_values["redo_department"] = before["redo_department"]
+        new_values["department"] = new_department_name
+        new_values["redo_department"] = after["redo_department"]
+    if before["redo_requested_by"] != after["redo_requested_by"]:
+        old_values["person_name"] = await _redo_person_name(db, before["redo_requested_by"])
+        old_values["redo_requested_by"] = before["redo_requested_by"]
+        new_values["person_name"] = new_person_name
+        new_values["redo_requested_by"] = after["redo_requested_by"]
+    if before["reason"] != after["reason"]:
+        old_values["reason"], new_values["reason"] = before["reason"], after["reason"]
+    changed_fields = [
+        field
+        for field in ("no_of_pieces", "sqft", "cost_per_sqft", "total_cost", "department", "person_name", "reason")
+        if field in new_values
+    ]
+    if changed_fields:
+        record_report_correction(
+            db,
+            user_id=current_user.id,
+            resource_type="redo",
+            table_name=Fab.__tablename__,
+            record_id=fab.id,
+            message=f"AG redo FAB {fab.id} edited from the Redos report ({', '.join(changed_fields)})",
+            old_values=old_values,
+            new_values=new_values,
+            changed_fields=changed_fields,
+        )
+
     await db.commit()
 
     current_cost_per_sqft = None
@@ -446,21 +502,8 @@ async def patch_redo_record(
     if current_total_cost is None and fab.cost_of_stone is not None:
         current_total_cost = round(_to_float(fab.cost_of_stone), 2)
 
-    department_name = None
-    if fab.redo_department is not None:
-        department_name = (
-            await db.execute(select(Department.name).where(Department.id == fab.redo_department).limit(1))
-        ).scalar_one_or_none()
-
-    person_name = None
-    if fab.redo_requested_by is not None:
-        user_row = (
-            await db.execute(
-                select(User.first_name, User.last_name).where(User.id == fab.redo_requested_by).limit(1)
-            )
-        ).first()
-        if user_row is not None:
-            person_name = (f"{(user_row[0] or '').strip()} {(user_row[1] or '').strip()}".strip() or f"User {fab.redo_requested_by}")
+    department_name = await _redo_department_name(db, fab.redo_department)
+    person_name = await _redo_person_name(db, fab.redo_requested_by)
 
     effective_sqft = _to_float(fab.redo_total_sqft)
     if effective_sqft <= 0:
@@ -475,10 +518,45 @@ async def patch_redo_record(
             "total_cost": current_total_cost,
             "department": department_name,
             "person_name": person_name,
-            "reason": None,
+            "reason": _notes_to_text(fab.notes),
         },
         "Redo record updated successfully",
     )
+
+
+def _redo_audit_snapshot(fab) -> dict:
+    """The editable values of an AG redo, in a form that compares and stores cleanly."""
+
+    def number(value):
+        return round(_to_float(value), 4) if value is not None else None
+
+    return {
+        "no_of_pieces": fab.no_of_pieces,
+        "sqft": number(fab.redo_total_sqft),
+        "cost_per_sqft": number(fab.cost_per_sqft),
+        "redo_department": fab.redo_department,
+        "redo_requested_by": fab.redo_requested_by,
+        "reason": _notes_to_text(fab.notes),
+    }
+
+
+async def _redo_department_name(db: AsyncSession, department_id: Optional[int]) -> Optional[str]:
+    if department_id is None:
+        return None
+    return (
+        await db.execute(select(Department.name).where(Department.id == department_id).limit(1))
+    ).scalar_one_or_none()
+
+
+async def _redo_person_name(db: AsyncSession, user_id: Optional[int]) -> Optional[str]:
+    if user_id is None:
+        return None
+    user_row = (
+        await db.execute(select(User.first_name, User.last_name).where(User.id == user_id).limit(1))
+    ).first()
+    if user_row is None:
+        return None
+    return f"{(user_row[0] or '').strip()} {(user_row[1] or '').strip()}".strip() or f"User {user_id}"
 
 
 def _range_bounds(start_date: Optional[date], end_date: Optional[date]) -> tuple[Optional[datetime], Optional[datetime]]:
@@ -4223,8 +4301,8 @@ async def get_owner_install_performance_report(
         "last_completion_at": None,
     })
 
-    for installer_id, _fab_id, sqft_str, completed_at in completion_rows:
-        stats = by_installer[installer_id]
+    for person_id, _fab_id, sqft_str, completed_at in completion_rows:
+        stats = by_installer[person_id]
         stats["completed_installs"] += 1
         stats["sqft_installed"] += _to_float(sqft_str)
 
@@ -4250,8 +4328,8 @@ async def get_owner_install_performance_report(
 
     timer_rows = (await db.execute(timer_query)).all()
 
-    for installer_id, work_seconds, pause_seconds in timer_rows:
-        stats = by_installer[installer_id]
+    for person_id, work_seconds, pause_seconds in timer_rows:
+        stats = by_installer[person_id]
         stats["work_hours"] = round(_to_float(work_seconds) / 3600, 2)
         stats["pause_hours"] = round(_to_float(pause_seconds) / 3600, 2)
 
@@ -4286,23 +4364,23 @@ async def get_owner_install_performance_report(
             )
         ).all()
 
-        for installer_id, hourly_rate, _effective_from in rate_rows:
-            if installer_id not in rates_map:
-                rates_map[installer_id] = _to_float(hourly_rate)
+        for person_id, hourly_rate, _effective_from in rate_rows:
+            if person_id not in rates_map:
+                rates_map[person_id] = _to_float(hourly_rate)
 
     installer_rows = []
-    for installer_id, stats in by_installer.items():
+    for person_id, stats in by_installer.items():
         work_hours = _to_float(stats.get("work_hours", 0.0))
         sqft_installed = _to_float(stats.get("sqft_installed", 0.0))
         sqft_per_hour = round((sqft_installed / work_hours), 2) if work_hours else 0.0
-        hourly_rate = _to_float(rates_map.get(installer_id, 0.0))
+        hourly_rate = _to_float(rates_map.get(person_id, 0.0))
         labor_cost = round(work_hours * hourly_rate, 2)
         cost_per_sqft = round((labor_cost / sqft_installed), 2) if sqft_installed else 0.0
 
         installer_rows.append(
             {
-                "installer_id": installer_id,
-                "installer_name": users_map.get(installer_id, f"User {installer_id}" if installer_id else "Unknown"),
+                "installer_id": person_id,
+                "installer_name": users_map.get(person_id, f"User {person_id}" if person_id else "Unknown"),
                 "completed_installs": stats["completed_installs"],
                 "sqft_installed": round(sqft_installed, 2),
                 "work_hours": round(work_hours, 2),

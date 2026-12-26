@@ -1,7 +1,10 @@
 server {
     listen 80;
     server_name api.odysseytracker.com;
-    client_max_body_size 100M;
+    # Uploads: 100 MB per file, and several files travel in one request
+    # (the web app allows up to 500 MB at a time), plus multipart overhead.
+    client_max_body_size 512M;
+    client_body_timeout 300s;
 
     location / {
         proxy_pass http://127.0.0.1:8003;
@@ -11,6 +14,8 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_connect_timeout 10s;
-        proxy_read_timeout 120s;
+        # Give a large upload time to arrive and be saved.
+        proxy_send_timeout 300s;
+        proxy_read_timeout 300s;
     }
 }

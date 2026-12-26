@@ -8,6 +8,7 @@ from sqlalchemy.orm import sessionmaker
 from pydantic_settings import BaseSettings
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 from src.app.utils.helpers import APP_TIMEZONE_NAME, to_app_tz
+from src.app.utils.upload_limits import DEFAULT_MAX_UPLOAD_SIZE
 
 load_dotenv()
 
@@ -68,7 +69,14 @@ SUPERUSER_LAST_NAME = os.getenv("SUPERUSER_LAST_NAME", "Admin")
 # File upload configuration
 STATIC_DIR = os.getenv("STATIC_DIR", os.path.join(BASE_DIR, "static"))
 UPLOADS_DIR = os.getenv("UPLOADS_DIR", os.path.join(STATIC_DIR, "uploads"))
-MAX_UPLOAD_SIZE = int(os.getenv("MAX_UPLOAD_SIZE", 5 * 1024 * 1024))  # 5 MB default
+
+
+def read_max_upload_size() -> int:
+    """Largest single upload in bytes: MAX_UPLOAD_SIZE from the environment, else 100 MB."""
+    return int(os.getenv("MAX_UPLOAD_SIZE") or DEFAULT_MAX_UPLOAD_SIZE)
+
+
+MAX_UPLOAD_SIZE = read_max_upload_size()
 ALLOWED_EXTENSIONS = os.getenv("ALLOWED_EXTENSIONS", "jpg,jpeg,png,gif,pdf,doc,docx,xls,xlsx,glb").split(",")
 
 # API base URL for generating file URLs

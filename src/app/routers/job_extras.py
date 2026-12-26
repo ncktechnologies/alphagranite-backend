@@ -22,6 +22,7 @@ from src.app.service.drafting import DraftingService
 from src.app.service.templating import TemplatingService
 from src.app.utils.helpers import success_response, error_response, app_now, to_app_tz
 from src.app.service.notifications import notify_fab_event
+from src.app.service.pdf_clean_copy import schedule_clean_copy
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File as FastAPIFile, Form
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
@@ -562,6 +563,9 @@ async def add_files_to_slabsmith(
         with open(file_path, "wb") as f:
             f.write(contents)
         
+        # A layout PDF's strip-merged copy is made in the background, ready for the first view.
+        schedule_clean_copy(str(file_path))
+
         # Create database record matching the actual files table schema
         file_record = File(
             name=file.filename,

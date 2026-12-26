@@ -1216,7 +1216,9 @@ async def get_shop_cut_plan_timer_state(
     )
     latest = latest_result.scalars().first()
 
-    now_ts = app_now().replace(second=0, microsecond=0)
+    # To the second, not the minute: a running timer must not read up to a minute
+    # low (or the same for a whole minute) each time the screen reloads it.
+    now_ts = app_now().replace(microsecond=0)
     _, total_actual_hours, total_actual_seconds = await _recalculate_shop_plan_work_percentage(
         db=db,
         plan=plan,
@@ -1251,6 +1253,8 @@ async def get_shop_cut_plan_timer_state(
             "total_actual_hours": total_actual_hours,
             "estimated_hours": float(plan.estimated_hours or 0),
             "work_percentage": int(plan.work_percentage or 0),
+            # When total_actual_seconds was worked out (same field as plans[].timer.as_of).
+            "as_of": now_ts.isoformat(),
         }
     }
 
