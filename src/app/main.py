@@ -345,6 +345,8 @@ app.include_router(hcp_payroll.router, prefix="/api/v1")
 app.include_router(notifications.router, prefix="/api/v1")
 app.include_router(completed_work_report.router, prefix="/api/v1")
 app.include_router(fab_time_reports.router, prefix="/api/v1")
+from src.app.custom_reports.router import router as custom_reports_router  # custom reports (M7)
+app.include_router(custom_reports_router, prefix="/api/v1")  # custom reports (M7), off unless CUSTOM_REPORTS_ENABLED=true
 
 # Register public routes WITHOUT authentication
 app.include_router(
