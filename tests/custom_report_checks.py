@@ -144,14 +144,6 @@ async def mismatches(db, user, first: date, last: date, labor: tuple[date, date]
 
     # Install Performance
     data = await endpoint(reports.get_owner_install_performance_report, db, user, top_n=100, **period)
-    # Asked one installer at a time: without a filter the report leaves out the hours of all but
-    # one of them (its loop reuses the name of the filter).
-    people = [row["installer_id"] for row in data["installer_breakdown"]]
-    data["installer_breakdown"] = [
-        row for person in people
-        for row in (await endpoint(reports.get_owner_install_performance_report, db, user, installer_id=person, **period))["installer_breakdown"]
-        if row["installer_id"] == person
-    ]
     for row in data["installer_breakdown"]:
         row["sqft_per_hour"], row["labor_cost_per_sqft"] = row["sqft_per_hour"] or None, row["labor_cost_per_sqft"] or None
     rows, sums = await ours("install_performance")
