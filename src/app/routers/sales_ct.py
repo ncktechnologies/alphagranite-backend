@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from typing import Optional
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.fab import Fab
@@ -46,6 +47,7 @@ async def update_sct_review(
             detail=f"FAB with ID {fab_id} not found"
         )
     
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     # Update SCT completion status
     fab.sct_completed = review_data.sct_completed
     
@@ -86,6 +88,11 @@ async def update_sct_review(
         fab.current_stage = "cut_list"
         fab.next_stage = stage_after_cut_list(fab)
     
+    await changes.save_action(
+        "sct_review_complete" if review_data.sct_completed else "sct_review",
+        f"SCT review {'completed' if review_data.sct_completed else 'changed'} for FAB {fab_id}",
+        extra={"notes": review_data.notes} if review_data.notes else None,
+    )
     await db.commit()
     await db.refresh(fab)
     
@@ -127,6 +134,7 @@ async def send_to_drafting(
             detail=f"FAB with ID {fab_id} not found"
         )
     
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     # Mark as revised and send back to drafting
     fab.revised = True
     fab.sct_completed = False
@@ -147,6 +155,11 @@ async def send_to_drafting(
     )
     db.add(fab_note)
     
+    await changes.save_action(
+        "sct_revision_request",
+        f"SCT asked for a revision of FAB {fab_id}",
+        extra={"notes": revision_data.notes} if revision_data.notes else None,
+    )
     await db.commit()
     await db.refresh(fab)
     await notify_fab_event(fab_id, "sales_revision_requested", current_user.id)
@@ -184,6 +197,7 @@ async def approve_and_send_to_slabsmith(
             detail=f"FAB with ID {fab_id} not found"
         )
     
+    changes = audit.ChangeLog(db, current_user).watch(fab)
     # Mark SCT as completed
     fab.sct_completed = approval_data.sct_completed
     if approval_data.sct_completed:
@@ -224,6 +238,11 @@ async def approve_and_send_to_slabsmith(
         )
         db.add(fab_note)
     
+    await changes.save_action(
+        "sct_approve",
+        f"SCT approved for FAB {fab_id}",
+        extra={"notes": approval_data.notes} if approval_data.notes else None,
+    )
     await db.commit()
     await db.refresh(fab)
     

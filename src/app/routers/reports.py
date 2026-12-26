@@ -42,7 +42,13 @@ from src.app.interface.generated_schemas import CNCDrafting, CostOfStone, CutLis
 from src.app.interface.response_wrappers import SuccessResponse, success_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers.completed_work_report import original_drafter_names
-from src.app.routers.report_corrections import REDOS_REPORT_MENU, record_report_correction, require_report_write
+from src.app.routers.report_corrections import (
+    REDOS_REPORT_MENU,
+    REPORT_CORRECTION_OPERATION,
+    record_report_correction,
+    require_report_write,
+)
+from src.app.service import audit
 from src.app.routers.fabs import CUT_PLAN_NAMES, CUT_SAW_PLAN_NAMES, CUT_WJ_PLAN_NAMES, FAB_STAGES, PUNCHOUT_REDIRECT_FAB_TYPES, _active_shop_cut_plan_visibility_filter, _cut_plan_key_expr, _get_shop_current_stage, _pending_cnc_widget_filter, _stage_filter_condition
 from src.app.service.business_days import business_days_between, business_days_between_count_partial_day_as_full
 from src.app.service.hcp_payroll_ingestion import pay_period_for_pull
@@ -474,9 +480,10 @@ async def patch_redo_record(
         if field in new_values
     ]
     if changed_fields:
-        record_report_correction(
+        await record_report_correction(
             db,
-            user_id=current_user.id,
+            user=current_user,
+            fab_id=fab.id,
             resource_type="redo",
             table_name=Fab.__tablename__,
             record_id=fab.id,
@@ -4787,6 +4794,7 @@ async def update_owner_installation_template_dashboard(
         )
 
     updated_timer_session = None
+    changes = audit.ChangeLog(db, current_user)
 
     if request_type == "templater":
         # Update Templating records for all FABs under this job
@@ -4799,6 +4807,7 @@ async def update_owner_installation_template_dashboard(
             select(Templating).where(Templating.fab_id.in_(fab_ids))
         )).scalars().all()
         for templating_record in templating_records:
+            changes.watch(templating_record, fab_id=templating_record.fab_id)
             if request.activity_complete is not None:
                 templating_record.is_completed = request.activity_complete
             if request.reason is not None:
@@ -4831,6 +4840,7 @@ async def update_owner_installation_template_dashboard(
                 query = query.where(TemplaterJobTimerSession.fab_id == request.fab_id)
             timer_session = (await db.execute(query)).scalars().first()
             if timer_session:
+                changes.watch(timer_session, fab_id=timer_session.fab_id)
                 if request.sqft_templated is not None:
                     timer_session.sqft_templated = request.sqft_templated
                 if request.sqft_not_templated is not None:
@@ -4858,6 +4868,7 @@ async def update_owner_installation_template_dashboard(
             select(InstallCompletion).where(InstallCompletion.fab_id.in_(fab_ids))
         )).scalars().all()
         for install_record in install_records:
+            changes.watch(install_record, fab_id=install_record.fab_id)
             if request.activity_complete is not None:
                 install_record.is_completed = request.activity_complete
             if request.reason is not None:
@@ -4889,6 +4900,7 @@ async def update_owner_installation_template_dashboard(
 
             timer_session = (await db.execute(query)).scalars().first()
             if timer_session:
+                changes.watch(timer_session, fab_id=timer_session.fab_id)
                 if request.sqft_installed is not None:
                     timer_session.sqft_installed = request.sqft_installed
                 if request.sqft_not_installed is not None:
@@ -4905,6 +4917,11 @@ async def update_owner_installation_template_dashboard(
                     detail="Installer timer session not found for the provided timer_session_id",
                 )
 
+    await changes.save_action(
+        REPORT_CORRECTION_OPERATION,
+        lambda fab_id: f"{f'FAB {fab_id}' if fab_id else 'Job timer'} corrected from the Installation & Template Dashboard",
+        extra={"job_id": request.job_id},
+    )
     await db.commit()
 
     # Fetch and return the updated record(s)
@@ -6721,6 +6738,7 @@ async def patch_owner_monthly_cut_completion(
     if not fab:
         raise error_response("Monthly cut completion record not found", 404)
 
+    changes = audit.ChangeLog(db, current_user).watch(fab, fields=("revenue", "cost_of_stone"))
     now = app_now()
 
     if patch.revenue is not None:
@@ -6762,6 +6780,7 @@ async def patch_owner_monthly_cut_completion(
 
     fab.updated_at = now
     fab.updated_by = current_user.id
+    await changes.save_action(REPORT_CORRECTION_OPERATION, f"FAB {fab.id} corrected from the Monthly Cut Completion report")
     await db.commit()
 
     current_sqft = round(_to_float(fab.total_sqft), 2)
@@ -6805,6 +6824,7 @@ async def patch_owner_monthly_install_completion(
     if completion is None:
         raise error_response("Install completion record not found for this FAB", 404)
 
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(completion).watch(fab, fields=("revenue",))
     now = app_now()
 
     if patch.sq_ft is not None:
@@ -6835,6 +6855,7 @@ async def patch_owner_monthly_install_completion(
     fab.updated_at = now
     fab.updated_by = current_user.id
 
+    await changes.save_action(REPORT_CORRECTION_OPERATION, f"FAB {fab.id} corrected from the Monthly Install Completion report")
     await db.commit()
 
     if installer is None and completion.installer_id:
@@ -6880,6 +6901,7 @@ async def patch_owner_daily_install_completion(
     if completion is None:
         raise error_response("Install completion record not found for this FAB", 404)
 
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(completion).watch(fab, fields=("revenue",))
     now = app_now()
 
     if patch.revenue is not None:
@@ -6904,6 +6926,7 @@ async def patch_owner_daily_install_completion(
     fab.updated_at = now
     fab.updated_by = current_user.id
 
+    await changes.save_action(REPORT_CORRECTION_OPERATION, f"FAB {fab.id} corrected from the Daily Install Completion report")
     await db.commit()
 
     if installer is None and completion.installer_id:

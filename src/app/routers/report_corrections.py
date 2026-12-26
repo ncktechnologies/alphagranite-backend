@@ -28,6 +28,7 @@ from src.app.database.user_role import UserRole
 from src.app.interface.generated_schemas import Revision, SalesCT, ShopRevision
 from src.app.interface.response_wrappers import SuccessResponse, success_response
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service import audit
 from src.app.utils.helpers import app_now, error_response
 
 router = APIRouter()
@@ -104,10 +105,10 @@ def require_report_write(menu_key: str, report_name: str):
     return dependency
 
 
-def record_report_correction(
+async def record_report_correction(
     db: AsyncSession,
     *,
-    user_id: int,
+    user: User,
     resource_type: str,
     table_name: str,
     record_id: int,
@@ -115,12 +116,17 @@ def record_report_correction(
     old_values: dict[str, Any],
     new_values: dict[str, Any],
     changed_fields: list[str],
+    fab_id: Optional[int] = None,
 ) -> None:
     """Queue an audit row for a correction made from a report; the caller commits."""
+    actor = await audit.actor_or_unknown(db, user)
     db.add(AuditTrail(
         activity_message=message,
         operation=REPORT_CORRECTION_OPERATION,
-        user_id=user_id,
+        user_id=actor.user_id,
+        department=actor.department,
+        role=actor.role,
+        fab_id=fab_id,
         resource_type=resource_type,
         activity_table_name=table_name,
         record_id=record_id,
@@ -207,9 +213,10 @@ async def correct_revision(
         revision.updated_at = app_now()
         revision.updated_by = current_user.id
         db.add(revision)
-        record_report_correction(
+        await record_report_correction(
             db,
-            user_id=current_user.id,
+            user=current_user,
+            fab_id=revision.fab_id,
             resource_type="revision",
             table_name=Revision.__tablename__,
             record_id=revision.id,
@@ -300,9 +307,10 @@ async def correct_shop_revision(
         shop_revision.updated_at = app_now()
         shop_revision.updated_by = current_user.id
         db.add(shop_revision)
-        record_report_correction(
+        await record_report_correction(
             db,
-            user_id=current_user.id,
+            user=current_user,
+            fab_id=shop_revision.fab_id,
             resource_type="shop_revision",
             table_name=ShopRevision.__tablename__,
             record_id=shop_revision.id,

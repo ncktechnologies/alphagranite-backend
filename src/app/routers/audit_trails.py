@@ -14,7 +14,7 @@ from src.app.database.fab import Fab
 from src.app.database.user import User
 from src.app.interface.response_wrappers import SuccessResponse
 from src.app.middleware.jwt_auth import get_current_user
-from src.app.service import audit_log
+from src.app.service import audit_log, audit_names
 from src.app.utils.helpers import error_response, success_response, app_now
 
 
@@ -305,6 +305,7 @@ async def list_audit_trails(
     result = await db.execute(sorted_query.offset(offset).limit(page_size))
     audits = result.scalars().all()
     departments = await audit_log.department_names(db)
+    names = await audit_names.load(db, audits)
 
     actor_ids: set[int] = {audit.user_id for audit in audits if audit.user_id is not None}
     related = {audit.id: _infer_related_ids(audit) for audit in audits}
@@ -349,7 +350,7 @@ async def list_audit_trails(
             fab=linked_fab,
             job=linked_job,
         )
-        item.update(audit_log.extra_fields(audit, users_by_id.get(audit.user_id), departments))
+        item.update(audit_log.extra_fields(audit, users_by_id.get(audit.user_id), departments, names))
         records.append(item)
 
     data = {
@@ -507,7 +508,9 @@ async def get_audit_trail_by_id(
         fab=fab,
         job=job,
     )
-    item.update(audit_log.extra_fields(audit, actor, await audit_log.department_names(db)))
+    item.update(audit_log.extra_fields(
+        audit, actor, await audit_log.department_names(db), await audit_names.load(db, [audit])
+    ))
     item["requested_by"] = current_user.id
 
     return success_response(item, "Audit trail details retrieved successfully")

@@ -215,6 +215,7 @@ async def test_revision_correction_writes_an_audit_row_with_old_and_new_values(a
     assert len(audits) == 1
     audit = audits[0]
     assert audit.user_id == EDITOR
+    assert (audit.fab_id, audit.role) == (15002, "Office Manager")
     assert audit.operation == "report_correction"
     assert audit.resource_type == "revision"
     assert audit.activity_table_name == "revisions"
@@ -345,6 +346,7 @@ async def test_shop_revision_type_and_note_can_be_corrected(api):
     audit = (await api.rows(AuditTrail))[0]
     assert (audit.user_id, audit.resource_type, audit.activity_table_name, audit.record_id) == (
         EDITOR, "shop_revision", "shop_revisions", 1)
+    assert (audit.fab_id, audit.role) == (15001, "Office Manager")
     assert audit.old_values == {"shop_revision_type": "CNC Programming", "revision_note": "Sink cutout off"}
     assert audit.new_values == {"shop_revision_type": "Material Issue", "revision_note": "Slab cracked at the sink cutout"}
 
@@ -400,6 +402,7 @@ async def test_redo_correction_writes_an_audit_row_with_old_and_new_values(api):
     assert len(audits) == 1
     audit = audits[0]
     assert audit.user_id == EDITOR
+    assert (audit.fab_id, audit.role) == (16001, "Office Manager")
     assert audit.operation == "report_correction"
     assert (audit.resource_type, audit.activity_table_name, audit.record_id) == ("redo", "fabs", 16001)
     assert audit.changed_fields == ["department", "reason"]

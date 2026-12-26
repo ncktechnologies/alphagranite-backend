@@ -524,6 +524,7 @@ async def add_file_to_shop_revision(
     shop_revision.updated_by = current_user.id
     db.add(shop_revision)
 
+    await audit.record_files(db, current_user, audit.FILE_ADD, uploaded_file_ids, place="Shop Revision", fab_id=shop_revision.fab_id)
     await db.commit()
     await db.refresh(shop_revision)
 

@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.future import select as async_select
 from pydantic import BaseModel, field_validator
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database.fab import Fab
 from src.app.database.job import Job
@@ -128,6 +129,9 @@ async def save_technician_clock(
         created_by=current_user.id
     )
     db.add(workflow)
+    await audit.ChangeLog(db, current_user, fab_id=workflow.fab_id).created(
+        workflow, "work_log_create", f"Work time logged for FAB {workflow.fab_id}"
+    ).save()
     await db.commit()
     await db.refresh(workflow)
     
@@ -312,6 +316,7 @@ async def add_files_to_final_programming(
     existing_file_ids.extend([str(fid) for fid in uploaded_file_ids])
     fp.file_ids = ",".join(existing_file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_ADD, uploaded_file_ids, place="Final Programming", fab_id=fp.fab_id)
     await db.commit()
     await db.refresh(fp)
     
@@ -326,7 +331,8 @@ async def add_files_to_final_programming(
 async def delete_file_from_final_programming(
     fp_id: int, 
     file_id: int,
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Delete file from final programming (soft delete in database)"""
     
@@ -347,6 +353,8 @@ async def delete_file_from_final_programming(
     file_ids.remove(file_id_str)
     fp.file_ids = ",".join(file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="Final Programming", fab_id=fp.fab_id)
+
     # Soft delete the file record
     file_result = await db.execute(async_select(File).where(File.id == file_id))
     file_record = file_result.scalar_one_or_none()
@@ -604,6 +612,7 @@ async def add_files_to_slabsmith(
     existing_file_ids.extend([str(fid) for fid in uploaded_file_ids])
     slabsmith.file_ids = ",".join(existing_file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_ADD, uploaded_file_ids, place="SlabSmith", fab_id=slabsmith.fab_id)
     await db.commit()
     await db.refresh(slabsmith)
     
@@ -618,7 +627,8 @@ async def add_files_to_slabsmith(
 async def delete_file_from_slabsmith(
     slabsmith_id: int, 
     file_id: int,  # Changed from str to int
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Delete file from SlabSmith (soft delete in database)"""
     
@@ -639,6 +649,8 @@ async def delete_file_from_slabsmith(
     file_ids.remove(file_id_str)
     slabsmith.file_ids = ",".join(file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="SlabSmith", fab_id=slabsmith.fab_id)
+
     # Soft delete the file record
     file_result = await db.execute(async_select(File).where(File.id == file_id))
     file_record = file_result.scalar_one_or_none()
@@ -751,6 +763,7 @@ async def add_files_to_drafting(
     existing_file_ids.extend([str(fid) for fid in uploaded_file_ids])
     drafting.file_ids = ",".join(existing_file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_ADD, uploaded_file_ids, place="Drafting", fab_id=drafting.fab_id)
     await db.commit()
     await db.refresh(drafting)
     
@@ -766,7 +779,8 @@ async def add_files_to_drafting(
 async def delete_file_from_drafting(
     drafting_id: int, 
     file_id: int,  # Changed from str to int
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
     """Delete file from drafting (soft delete in database)"""
     
@@ -787,6 +801,8 @@ async def delete_file_from_drafting(
     file_ids.remove(file_id_str)
     drafting.file_ids = ",".join(file_ids)
     
+    await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="Drafting", fab_id=drafting.fab_id)
+
     # Soft delete the file record
     file_result = await db.execute(async_select(File).where(File.id == file_id))
     file_record = file_result.scalar_one_or_none()

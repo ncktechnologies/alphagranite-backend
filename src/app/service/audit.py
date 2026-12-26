@@ -30,7 +30,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Iterable, Mapping, Optional, Union
+from typing import Any, Callable, Iterable, Mapping, Optional, Union
 from uuid import UUID
 
 import sqlalchemy as sa
@@ -38,7 +38,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.database.audit_trail import AuditTrail
+from src.app.database.business_job import BusinessJob
 from src.app.database.department import Department
+from src.app.database.file import File
 from src.app.database.role import Role
 from src.app.database.user import User
 from src.app.database.user_role import UserRole
@@ -69,12 +71,14 @@ def _display_name(user: User) -> Optional[str]:
     return full_name or user.username or None
 
 
-async def actor_for(db: AsyncSession, user: Union[User, int, None]) -> Actor:
-    """Look up the department and role names of *user* (a ``User`` or a user id)."""
+async def actor_for(db: AsyncSession, user: Union[User, Actor, int, None]) -> Actor:
+    """Look up the department and role names of *user* (a ``User`` or a user id; an ``Actor`` is already done)."""
+    if isinstance(user, Actor):
+        return user
     if user is None:
         return Actor(user_id=0)
     if not isinstance(user, User):
-        user_id = int(user)
+        user_id = int(getattr(user, "id", user))
         user = await db.get(User, user_id)
         if user is None:
             return Actor(user_id=user_id)
@@ -169,6 +173,21 @@ def _comparable(value: Any) -> Any:
     return value
 
 
+def _same(old: Any, new: Any) -> bool:
+    """Whether two values mean the same: "" is empty like None, and "42" is the number 42.0."""
+    old, new = _comparable(old), _comparable(new)
+    if old == new:
+        return True
+    if old in (None, "") and new in (None, ""):
+        return True
+    if isinstance(old, str) != isinstance(new, str) and not isinstance(old, bool) and not isinstance(new, bool):
+        try:
+            return float(old) == float(new)
+        except (TypeError, ValueError):
+            return False
+    return False
+
+
 def json_safe(value: Any) -> Any:
     """Turn a value into something that can be stored in a JSON column."""
     value = _comparable(value)
@@ -210,7 +229,7 @@ def diff(
     changed = [
         key
         for key in new
-        if key not in ignored and key in old and _comparable(old[key]) != _comparable(new[key])
+        if key not in ignored and key in old and not _same(old[key], new[key])
     ]
     return (
         changed,
@@ -228,7 +247,7 @@ def _default_message(operation: str, table: str, record_id: Optional[int], chang
 
 async def record_change(
     db: AsyncSession,
-    user: Union[User, int, None],
+    user: Union[User, Actor, int, None],
     table: str,
     record_id: Optional[int],
     old: Any,
@@ -309,14 +328,23 @@ FAB_UPDATE = "fab_update"
 
 _STAGE_LABELS = {
     "templating": "Templating",
+    "templatings": "Templating",
+    "draftings": "Drafting",
+    "slab_smiths": "SlabSmith",
+    "final_programmings": "Final Programming",
+    "cnc_draftings": "CNC Programming",
+    "resurface_schedulings": "Resurfacing",
     "pre_draft_review": "Pre-Draft Review",
     "drafting": "Drafting",
     "sales_ct": "SCT",
+    "sales_check": "SCT",
     "slab_smith_request": "SlabSmith",
     "slabsmith": "SlabSmith",
     "final_programming": "Final Programming",
     "wj_programming": "WJ Programming",
+    "wj_programmings": "WJ Programming",
     "wj_scheduling": "WJ Scheduling",
+    "wj_schedulings": "WJ Scheduling",
     "cut_list": "Cut List",
     "cnc": "CNC Programming",
     "shop": "Shop",
@@ -336,6 +364,24 @@ def stage_label(stage: Optional[str]) -> str:
     return _STAGE_LABELS.get(stage, stage.replace("_", " ").title())
 
 
+# The columns of a timer session worth reading back. The rest is clock bookkeeping
+# (pause starts, running totals) that the timer itself shows.
+TIMER_FIELDS = (
+    "drafter_id", "user_id", "operator_id", "installer_id", "templater_id", "workstation_id", "status",
+    "cumulative_sqft_drafted", "work_percentage_done", "total_time_spent", "total_work_seconds",
+)
+_TIMER_ACTIONS = {
+    "start": ("timer_start", "started"),
+    "pause": ("timer_pause", "paused"),
+    "on_hold": ("timer_pause", "paused"),
+    "resume": ("timer_resume", "resumed"),
+    "end": ("timer_stop", "stopped"),
+    "stop": ("timer_stop", "stopped"),
+}
+_ROW_FIELDS = frozenset({"id", "fab_id"})  # which row it is, not something the user entered
+_FAB_STAGE_FIELDS = ("current_stage", "next_stage")
+
+
 class ChangeLog:
     """Collects the records one request changes and writes their audit entries together.
 
@@ -351,19 +397,26 @@ class ChangeLog:
     A watched FAB needs no operation: a stage move is logged as ``fab_stage_change``
     ("FAB 12 moved from Templating to Pre-Draft Review"), anything else as
     ``fab_update``. Records that did not change write nothing.
+
+    ``save`` writes one entry per record. ``save_action`` writes one entry per FAB
+    holding everything the action changed: the drafting that was submitted and the
+    stage its FAB moved to read as one thing the person did.
     """
 
     def __init__(self, db: AsyncSession, user: Union[User, int, None], fab_id: Optional[int] = None):
         self.db = db
         self.user = user
         self.fab_id = fab_id
-        self._watched: list[dict[str, Any]] = []
-        self._created: list[dict[str, Any]] = []
-        self._deleted: list[dict[str, Any]] = []
+        self._items: list[dict[str, Any]] = []
 
-    @staticmethod
-    def _table(record: Any, table: Optional[str]) -> str:
-        return table or record.__tablename__
+    def _add(self, kind: str, record: Any, before: Optional[dict[str, Any]], operation: Optional[str],
+             message: Optional[str], table: Optional[str], fab_id: Optional[int],
+             extra: Optional[Mapping[str, Any]] = None, fields: Optional[Iterable[str]] = None) -> None:
+        self._items.append({
+            "kind": kind, "record": record, "before": before, "operation": operation, "message": message,
+            "table": table or record.__tablename__, "fab_id": fab_id, "extra": extra,
+            "fields": tuple(fields) if fields is not None else None,
+        })
 
     def watch(
         self,
@@ -374,20 +427,19 @@ class ChangeLog:
         table: Optional[str] = None,
         fab_id: Optional[int] = None,
         extra: Optional[Mapping[str, Any]] = None,
+        fields: Optional[Iterable[str]] = None,
     ) -> "ChangeLog":
+        """Take the "before" picture of *record*; ``fields`` limits it to those columns."""
         if record is None or not _can_audit(self.db):
             return self
         try:
-            self._watched.append(
-                {"record": record, "before": snapshot(record), "operation": operation, "message": message,
-                 "table": self._table(record, table), "fab_id": fab_id, "extra": extra}
-            )
+            self._add("watched", record, snapshot(record, fields), operation, message, table, fab_id, extra, fields)
         except Exception:
             logger.exception("Could not take the audit picture of %r", record)
         return self
 
     def _item(self, record: Any) -> Optional[dict[str, Any]]:
-        return next((item for item in self._watched if item["record"] is record), None)
+        return next((item for item in self._items if item["kind"] == "watched" and item["record"] is record), None)
 
     def before(self, record: Any) -> dict[str, Any]:
         """The picture taken of *record* when it was watched."""
@@ -405,22 +457,33 @@ class ChangeLog:
     def created(
         self,
         record: Any,
-        operation: str,
+        operation: Optional[str] = None,
         message: Optional[str] = None,
         *,
         table: Optional[str] = None,
         fab_id: Optional[int] = None,
+        fields: Optional[Iterable[str]] = None,
+        replaces: Any = None,
+        lead: bool = False,
     ) -> "ChangeLog":
-        self._created.append(
-            {"record": record, "operation": operation, "message": message,
-             "table": self._table(record, table), "fab_id": fab_id}
-        )
+        """A new record. ``replaces`` is the record it takes over from (a reassignment adds a
+        new row), so the entry shows what the values were before. ``lead`` puts it ahead of the
+        records collected so far, so ``save_action`` names the entry's area after it."""
+        if not _can_audit(self.db):
+            return self
+        try:
+            before = snapshot(replaces, fields) if replaces is not None else None
+            self._add("created", record, before, operation, message, table, fab_id, fields=fields)
+            if lead:
+                self._items.insert(0, self._items.pop())
+        except Exception:
+            logger.exception("Could not take the audit picture of %r", record)
         return self
 
     def deleted(
         self,
         record: Any,
-        operation: str,
+        operation: Optional[str] = None,
         message: Optional[str] = None,
         *,
         table: Optional[str] = None,
@@ -430,68 +493,224 @@ class ChangeLog:
         if not _can_audit(self.db):
             return self
         try:
-            self._deleted.append(
-                {"before": snapshot(record), "record_id": getattr(record, "id", None), "operation": operation,
-                 "message": message, "table": self._table(record, table), "fab_id": fab_id}
-            )
+            self._add("deleted", record, snapshot(record), operation, message, table, fab_id)
         except Exception:
             logger.exception("Could not take the audit picture of %r", record)
         return self
 
-    def _fab_id_for(self, item: dict[str, Any], record: Any = None) -> Optional[int]:
+    def _fab_id_for(self, item: dict[str, Any]) -> Optional[int]:
         if item["fab_id"] is not None:
             return item["fab_id"]
-        if item["table"] == FAB_TABLE and record is not None:
-            return getattr(record, "id", None)
+        if item["table"] == FAB_TABLE and item["kind"] != "deleted":
+            return getattr(item["record"], "id", None)
         return self.fab_id
+
+    async def _take(self) -> list[dict[str, Any]]:
+        """The collected records with their "after" pictures; the log starts empty again."""
+        items, self._items = self._items, []
+        if not _can_audit(self.db):
+            return []
+        if any(item["kind"] == "created" for item in items):
+            await self.db.flush()  # new records need their ids
+        taken = []
+        for item in items:
+            try:
+                item["after"] = None if item["kind"] == "deleted" else snapshot(item["record"], item["fields"])
+                item["record_id"] = item["before"].get("id") if item["kind"] == "deleted" else getattr(item["record"], "id", None)
+            except Exception:
+                logger.exception("Could not take the audit picture of %r", item["record"])
+                continue
+            taken.append(item)
+        return taken
 
     async def save(self) -> list[AuditTrail]:
         """Write one audit entry per record that changed. Call right before the commit."""
         entries: list[Optional[AuditTrail]] = []
-        if not _can_audit(self.db):
-            self._watched, self._created, self._deleted = [], [], []
-            return []
-        if self._created:
-            await self.db.flush()  # new records need their ids
-
-        for item in self._watched:
-            record = item["record"]
-            try:
-                after = snapshot(record)
-            except Exception:
-                logger.exception("Could not take the audit picture of %r", record)
-                continue
-            operation, message = item["operation"], item["message"]
-            if item["table"] == FAB_TABLE:
-                old_stage, new_stage = item["before"].get("current_stage"), after.get("current_stage")
+        items = await self._take()
+        for item in sorted(items, key=lambda item: ("watched", "created", "deleted").index(item["kind"])):
+            operation, message, record_id = item["operation"], item["message"], item["record_id"]
+            if item["table"] == FAB_TABLE and item["kind"] == "watched":
+                old_stage, new_stage = item["before"].get("current_stage"), item["after"].get("current_stage")
                 if old_stage != new_stage:
                     operation = operation or FAB_STAGE_CHANGE
                     message = message or (
-                        f"FAB {record.id} moved from {stage_label(old_stage)} to {stage_label(new_stage)}"
+                        f"FAB {record_id} moved from {stage_label(old_stage)} to {stage_label(new_stage)}"
                     )
                 else:
                     operation = operation or FAB_UPDATE
-                    message = message or f"FAB {record.id} updated"
+                    message = message or f"FAB {record_id} updated"
             entries.append(await record_change(
-                self.db, self.user, item["table"], getattr(record, "id", None), item["before"], after,
+                self.db, self.user, item["table"], record_id, item["before"], item["after"],
                 operation or f"{item['table']}_update", message,
-                fab_id=self._fab_id_for(item, record), extra=item["extra"],
+                fab_id=self._fab_id_for(item), extra=item["extra"],
                 resource_type="fab" if item["table"] == FAB_TABLE else None,
             ))
-
-        for item in self._created:
-            record = item["record"]
-            entries.append(await record_change(
-                self.db, self.user, item["table"], getattr(record, "id", None), None, record,
-                item["operation"], item["message"], fab_id=self._fab_id_for(item, record),
-                resource_type="fab" if item["table"] == FAB_TABLE else None,
-            ))
-
-        for item in self._deleted:
-            entries.append(await record_change(
-                self.db, self.user, item["table"], item["record_id"], item["before"], None,
-                item["operation"], item["message"], fab_id=self._fab_id_for(item),
-            ))
-
-        self._watched, self._created, self._deleted = [], [], []
         return [entry for entry in entries if entry is not None]
+
+    async def save_action(
+        self,
+        operation: str,
+        message: Union[str, Callable[[Optional[int]], str]],
+        *,
+        extra: Optional[Mapping[str, Any]] = None,
+        always: bool = False,
+    ) -> list[AuditTrail]:
+        """Write one entry per FAB for the whole action. Call right before the commit.
+
+        The first collected record that changed names the entry's area; the changes of the
+        others are added to it (a FAB column also found on that record is shown as ``fab_...``).
+        For an action on several FABs, ``message`` can be a function of the FAB id.
+        """
+        groups: dict[Optional[int], list[dict[str, Any]]] = {}
+        for item in await self._take():
+            groups.setdefault(self._fab_id_for(item), []).append(item)
+
+        entries: list[Optional[AuditTrail]] = []
+        user = self.user
+        if len(groups) > 1:
+            user = await actor_or_unknown(self.db, user)
+        for fab_id, items in groups.items():
+            try:
+                lead, old, new = _merge(items)
+            except Exception:
+                logger.exception("Audit entry not written: %s for FAB %s", operation, fab_id)
+                continue
+            entries.append(await record_change(
+                self.db, user, lead["table"], lead["record_id"], old, new, operation,
+                message(fab_id) if callable(message) else message,
+                fab_id=fab_id, extra=extra, always=always, ignore=(),
+                resource_type="fab" if lead["table"] == FAB_TABLE else None,
+            ))
+        return [entry for entry in entries if entry is not None]
+
+    async def save_timer(
+        self,
+        label: str,
+        action: str,
+        *,
+        person_id: Optional[int] = None,
+        job_id: Optional[int] = None,
+        extra: Optional[Mapping[str, Any]] = None,
+    ) -> list[AuditTrail]:
+        """One entry for someone pressing start, pause, resume or stop on a timer.
+
+        ``person_id`` is whose timer it is: kept when it is not the person who pressed the button.
+        ``job_id`` names the job of a timer that runs on a whole job instead of one FAB.
+        """
+        operation, verb = _TIMER_ACTIONS.get(action, (f"timer_{action}", action))
+        context = {key: value for key, value in (extra or {}).items() if value not in (None, "")}
+        if person_id is not None and person_id != getattr(self.user, "id", self.user):
+            context["timer_person_id"] = person_id
+        where = f"FAB {self.fab_id}"
+        if self.fab_id is None:
+            context["job_id"] = job_id
+            where = await _job_text(self.db, job_id)
+        return await self.save_action(operation, f"{label} timer {verb} for {where}", extra=context, always=True)
+
+
+def _changes_in(item: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The changed fields of one collected record, always with a before and an after value."""
+    before = item["before"]
+    if item["kind"] == "created" and before is not None:
+        before = {key: value for key, value in before.items() if key not in _CREATE_IGNORED_FIELDS | _ROW_FIELDS}
+    changed, old, new = diff(before, item["after"])
+    if item["kind"] != "watched":
+        changed = [key for key in changed if key not in _ROW_FIELDS | _CREATE_IGNORED_FIELDS]
+    return {key: (old or {}).get(key) for key in changed}, {key: (new or {}).get(key) for key in changed}
+
+
+def _merge(items: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """``(lead record, old values, new values)`` of everything one action changed on a FAB."""
+    changes = [(item, *_changes_in(item)) for item in items]
+    lead, old, new = next((change for change in changes if change[2]), changes[0])
+    old, new = dict(old), dict(new)
+    lead_columns = set(lead["before"] or {}) | set(lead["after"] or {})
+    if lead["table"] != FAB_TABLE and any(item["table"] == FAB_TABLE for item in items):
+        for field in _FAB_STAGE_FIELDS:  # the stage a FAB is in is read from the FAB
+            old.pop(field, None)
+            new.pop(field, None)
+    for item, item_old, item_new in changes:
+        if item is lead:
+            continue
+        prefix = "fab_" if item["table"] == FAB_TABLE else f"{item['table']}_"
+        for field, value in item_new.items():
+            taken = field in lead_columns and not (item["table"] == FAB_TABLE and field in _FAB_STAGE_FIELDS)
+            name = f"{prefix}{field}" if taken or field in new else field
+            old[name], new[name] = item_old[field], value
+    return lead, old, new
+
+
+async def _job_text(db: AsyncSession, job_id: Optional[int]) -> str:
+    """"job 15234": the number staff know, or the id when it can't be read."""
+    number = None
+    if _can_audit(db):
+        try:
+            async with db.begin_nested():
+                number = (await db.execute(select(BusinessJob.job_number).where(BusinessJob.id == job_id))).scalar_one_or_none()
+        except Exception:
+            logger.exception("Could not read the number of job %s", job_id)
+    return f"job {number or job_id}"
+
+
+async def latest_by_fab(db: AsyncSession, model: Any, fab_ids: Iterable[int]) -> dict[int, Any]:
+    """The newest *model* row of each FAB: what a new assignment takes over from."""
+    if not _can_audit(db):
+        return {}
+    try:
+        async with db.begin_nested():
+            rows = (await db.execute(
+                select(model).where(model.fab_id.in_(list(fab_ids))).order_by(model.id)
+            )).scalars().all()
+        return {row.fab_id: row for row in rows}
+    except Exception:
+        logger.exception("Could not read the earlier %s rows", model.__tablename__)
+        return {}
+
+
+FILE_ADD = "file_add"
+FILE_REMOVE = "file_remove"
+FILE_TABLE = "files"
+JOB_TABLE = "business_jobs"
+
+
+async def record_files(
+    db: AsyncSession,
+    user: Union[User, int, None],
+    operation: str,
+    files: Iterable[Union[int, str]],
+    *,
+    place: Optional[str] = None,
+    fab_id: Optional[int] = None,
+    job_id: Optional[int] = None,
+) -> Optional[AuditTrail]:
+    """One entry for files added to (or removed from) a FAB or a job: their names, never what is in them.
+
+    ``files`` holds file ids or names. A file that no longer exists writes nothing:
+    its removal was recorded when it was deleted.
+    """
+    if not _can_audit(db) or (fab_id is None and job_id is None):
+        return None
+    await db.flush()
+    try:
+        ids = [file for file in files if isinstance(file, int)]
+        names = [file for file in files if isinstance(file, str)]
+        async with db.begin_nested():
+            if ids:
+                rows = (await db.execute(select(File.id, File.name).where(File.id.in_(ids)).order_by(File.id))).all()
+                names += [name for _, name in rows]
+    except Exception:
+        logger.exception("Audit entry not written: %s on %s", operation, files)
+        return None
+    if not names:
+        return None
+    added = operation == FILE_ADD
+    target = f"FAB {fab_id}" if fab_id is not None else await _job_text(db, job_id)
+    what = f'File "{names[0]}"' if len(names) == 1 else f"{len(names)} files"
+    where = f"{'to' if added else 'from'} {place} for {target}" if place else f"{'to' if added else 'from'} {target}"
+    return await record_change(
+        db, user,
+        FILE_TABLE if fab_id is not None else JOB_TABLE,
+        (ids[0] if len(ids) == 1 else None) if fab_id is not None else job_id,
+        {"files": None if added else names}, {"files": names if added else None},
+        operation, f"{what} {'added' if added else 'removed'} {where}", fab_id=fab_id,
+    )

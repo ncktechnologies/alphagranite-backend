@@ -32,6 +32,7 @@ from src.app.interface.business_schemas import (
 )
 from src.app.interface.response_wrappers import SuccessResponse
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service import audit
 from src.app.service.file import FileService
 from src.app.utils.config import get_settings
 from src.app.utils.helpers import success_response, app_now, to_app_tz, app_today
@@ -903,6 +904,9 @@ async def update_workstation_task_by_id(
             detail="actual_end_date cannot be earlier than actual_start_date",
         )
 
+    changes = audit.ChangeLog(db, current_user, fab_id=plan.fab_id).watch(
+        plan, "shop_plan_progress", f"Shop plan progress changed for FAB {plan.fab_id}"
+    )
     if payload.work_percentage is not None:
         plan.work_percentage = payload.work_percentage
     if payload.actual_start_date is not None:
@@ -915,6 +919,7 @@ async def update_workstation_task_by_id(
     plan.updated_at = app_now()
     plan.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(plan)
 
@@ -1209,6 +1214,7 @@ async def _process_current_operator_job_timer_action(
             fab_id=fab_id,
             job_id=job_id,
         )
+        changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
         if normalized_action == "start":
             if active_session:
                 raise HTTPException(status_code=400, detail="An active timer session already exists for this job")
@@ -1232,6 +1238,7 @@ async def _process_current_operator_job_timer_action(
             )
             db.add(session)
             await db.flush()
+            changes.created(session, fields=audit.TIMER_FIELDS)
 
             db.add(
                 OperatorJobTimerEvent(
@@ -1368,6 +1375,7 @@ async def _process_current_operator_job_timer_action(
             as_of=action_ts,
         )
 
+        await changes.save_timer("Shop", normalized_action, person_id=operator_id, job_id=job_id, extra={"note": note})
         await db.commit()
         if target_session.id:
             await db.refresh(target_session)
@@ -1740,6 +1748,11 @@ async def upload_operator_job_qa_file(
             task_id=task_id,
             request=request,
         ))
+
+    await audit.record_files(
+        db, current_user, audit.FILE_ADD, [saved["id"] for saved in uploaded], place="Shop", fab_id=fab_id
+    )
+    await db.commit()
 
     return success_response(
         {
