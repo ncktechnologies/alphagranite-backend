@@ -1,4 +1,13 @@
 {
+  "employees": [
+    "department",
+    "email",
+    "hcp_employee_id",
+    "name",
+    "phone",
+    "role",
+    "status"
+  ],
   "fabs/cnc": [
     "acct_name",
     "cnc_ln_ft",
