@@ -6606,6 +6606,36 @@ async def get_resurface_schedule(
     )
 
 
+# Cost of Stone columns the server sorts over the whole queue (its query joins the job and account only).
+COST_OF_STONE_SORT_COLUMNS = {
+    name: FAB_SORT_COLUMNS[name]
+    for name in ("fab_id", "fab_type", "job_no", "job_name", "acct_name", "total_sq_ft", "revenue", "sct_completed_date")
+}
+
+
+def _cost_of_stone_row(row) -> dict:
+    """One Cost of Stone queue row as the list returns it."""
+    sct_completed_dt = row.sct_completed_date
+    return {
+        "fab_id": row.fab_id,
+        "fab_type": row.fab_type,
+        "job_number": row.job_number,
+        "job_name": row.job_name,
+        "account_name": row.account_name,
+        "stone_type_name": row.stone_type_name,
+        "stone_color_name": row.stone_color_name,
+        "edge_name": row.edge_name,
+        "stone_thickness_value": row.stone_thickness_value,
+        "input_area": row.input_area,
+        "fab_info": row.fab_info,
+        "total_sqft": float(row.total_sqft) if row.total_sqft is not None else None,
+        "revenue": float(row.revenue) if row.revenue is not None else None,
+        "cost_of_stone": float(row.cost_of_stone) if row.cost_of_stone is not None else None,
+        "sct_completed_date": sct_completed_dt.isoformat() if sct_completed_dt else None,
+        "is_cost_of_stone_editable": True,
+    }
+
+
 @router.get("/fabs/cost-of-stone", response_model=SuccessResponse[dict])
 async def get_fabs_cost_of_stone_queue(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
@@ -6616,6 +6646,12 @@ async def get_fabs_cost_of_stone_queue(
     date_filter: Optional[str] = Query(None, description="Predefined date filter: today, this_week, last_week, this_month, last_month, next_week, next_month"),
     sct_completed_start: Optional[date] = Query(None, description="Filter by sct_completed_date on or after this date (YYYY-MM-DD)"),
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
+    sort_by: Optional[str] = Query(None, description="Sort the whole queue by a column: fab_id, fab_type, job_no, job_name, acct_name, total_sq_ft, revenue, sct_completed_date (with sort_dir). Without it: oldest SCT completion first."),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with sort_by"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the queue as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -6628,6 +6664,17 @@ async def get_fabs_cost_of_stone_queue(
     Returns rows grouped by sct_completed_date.
     """
     _ = current_user
+
+    # Check the sort and export options before touching the queue.
+    order_by = order_by_for(COST_OF_STONE_SORT_COLUMNS, sort_by, sort_dir, Fab.id) if sort_by else None
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_set = fab_export_list("cost_of_stone")
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
 
     base_query = (
         select(
@@ -6707,13 +6754,28 @@ async def get_fabs_cost_of_stone_queue(
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
 
-    result = await db.execute(
-        base_query
-        .order_by(Fab.sct_completed_date.asc().nulls_last(), Fab.id.desc())
-        .offset(skip)
-        .limit(limit)
+    # A sorted column orders the whole queue; otherwise oldest SCT completion first, as before.
+    ordered_query = base_query.order_by(
+        *(order_by or (Fab.sct_completed_date.asc().nulls_last(), Fab.id.desc()))
     )
+
+    if export == "all":
+        ensure_within_export_limit(total)
+        export_rows = [_cost_of_stone_row(row) for row in (await db.execute(ordered_query)).all()]
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(export_rows)), skipped_columns,
+            row_count=len(export_rows),
+        )
+
+    result = await db.execute(ordered_query.offset(skip).limit(limit))
     rows = result.all()
+
+    if export == "page":
+        page_rows = [_cost_of_stone_row(row) for row in rows]
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(page_rows)), skipped_columns,
+            row_count=len(page_rows),
+        )
 
     data = []
     grouped_rows = defaultdict(list)
@@ -6721,24 +6783,7 @@ async def get_fabs_cost_of_stone_queue(
         sct_completed_dt = row.sct_completed_date
         group_key = sct_completed_dt.date().isoformat() if sct_completed_dt else "unknown"
 
-        row_data = {
-            "fab_id": row.fab_id,
-            "fab_type": row.fab_type,
-            "job_number": row.job_number,
-            "job_name": row.job_name,
-            "account_name": row.account_name,
-            "stone_type_name": row.stone_type_name,
-            "stone_color_name": row.stone_color_name,
-            "edge_name": row.edge_name,
-            "stone_thickness_value": row.stone_thickness_value,
-            "input_area": row.input_area,
-            "fab_info": row.fab_info,
-            "total_sqft": float(row.total_sqft) if row.total_sqft is not None else None,
-            "revenue": float(row.revenue) if row.revenue is not None else None,
-            "cost_of_stone": float(row.cost_of_stone) if row.cost_of_stone is not None else None,
-            "sct_completed_date": sct_completed_dt.isoformat() if sct_completed_dt else None,
-            "is_cost_of_stone_editable": True,
-        }
+        row_data = _cost_of_stone_row(row)
 
         data.append(row_data)
         grouped_rows[group_key].append(row_data)

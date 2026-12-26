@@ -525,6 +525,32 @@ FAB_EXPORT_LISTS["slabsmith"] = FabExportList(
 )
 
 
+def _number_or_zero(field: str) -> Callable[[FabRow], str]:
+    return lambda row: _number(row.get(field) if row.get(field) is not None else 0)
+
+
+# Cost of Stone (GET /fabs/cost-of-stone; web: pages/jobs/roles/cost_of_stone.tsx/CostOfStonePage.tsx).
+# Its rows are flat (fab_id, job_number, job_name, ...) and carry no hold status: the table
+# shows every FAB as Active, so the file does too.
+FAB_EXPORT_LISTS["cost_of_stone"] = FabExportList(
+    "cost-of-stone",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "stone_cost", "total_sq_ft", "revenue"),
+    {
+        "on_hold": ExportColumn("ON HOLD", lambda row: "Active"),
+        "fab_id": ExportColumn("FAB ID", _field("fab_id")),
+        "job_no": ExportColumn("JOB NO", _field("job_number")),
+        "fab_info": ExportColumn(
+            "FAB INFO", lambda row: fab_info({**row, "job_details": {"name": row.get("job_name")}})
+        ),
+        "stone_cost": ExportColumn(
+            "Cost Of Stone", lambda row: "-" if row.get("cost_of_stone") is None else _fixed2(row.get("cost_of_stone"))
+        ),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", _number_or_zero("total_sqft")),
+        "revenue": ExportColumn("REVENUE", _number_or_zero("revenue")),
+    },
+)
+
+
 def _est_shop_date(row: FabRow) -> str:
     """Install to Schedule's Est Shop Date: the shop's date, else the date the plans end."""
     return _date_field("shop_est_completion_date", "estimated_completion_date")(row) or "-"
