@@ -13,6 +13,7 @@ from fastapi.params import Param
 
 from src.app.custom_reports import service
 from src.app.custom_reports.data_sets import DATA_SETS
+from src.app.custom_reports.report_data import stage_label
 from src.app.custom_reports.templates import TEMPLATES
 from src.app.routers import completed_work_report, fab_time_reports, reports
 from src.app.service.fab_timeline import TimelineFilters
@@ -267,6 +268,9 @@ async def mismatches(db, user, first: date, last: date, labor: tuple[date, date]
     ) if (sums[mine] or 0) != 0 and _same(sums[mine]) != _same(kpis[key])]
     data = await endpoint(reports.get_owner_shop_status_report, db, user)
     await check("shop_status", [data["summary"]], same_keys(*data["summary"]))
+    await check("shop_status_stages", [{**row, "stage": stage_label(row["stage"])} for row in data["stage_status"]], same_keys(
+        "stage", "fab_count", "avg_age_days", "max_age_days", "stalled_over_14_days", "total_sqft", "total_linear_ft"),
+        totals={key: data["summary"][key] for key in ("total_sqft", "total_linear_ft")})
     # Whole weeks: the custom report lists the weeks that start in the period.
     monday, sunday = first + timedelta(days=-first.weekday() % 7), last + timedelta(days=6 - last.weekday())
     data = await endpoint(reports.get_owner_weekly_trends_report, db, user, from_date=monday, to_date=sunday)

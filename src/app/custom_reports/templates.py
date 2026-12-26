@@ -256,7 +256,10 @@ _add(*_REPORT, "fab_money", "FABs, revenue and gross profit by month", "FABs cre
      ], calculations=[_calc("margin", "Gross margin %", "value_gp", "percent", "value_revenue", "percent")],
      chart={"type": "bar", "values": ["value_revenue", "value_gp"]})
 
-_add("Shop Status", "/report/shop-status", "shop_status", "shop_status", "Shop Status", "The totals of the report as they are now.", "shop_status")
+_REPORT = ("Shop Status", "/report/shop-status", "shop_status")
+_add(*_REPORT, "shop_status", "Shop Status", "The totals of the report as they are now.", "shop_status")
+_add(*_REPORT, "shop_status_stages", "Shop Status by stage", "The table of the report: FABs, age and square feet in each shop stage now.",
+     "shop_status_stages", totals=True, sort=_down("fab_count"))
 
 _REPORT = ("Install & Template Trends", "/report/weekly-trends", "install_template_trends")
 _add(*_REPORT, "weekly_trends", "Install & Template Trends", "Each week's FABs, installs, revenue and square feet. Last 12 weeks.",

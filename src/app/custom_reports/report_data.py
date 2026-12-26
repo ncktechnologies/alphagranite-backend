@@ -332,6 +332,10 @@ async def _shop_status(db, user, _first, _last_day):
     return [(await _report(reports.get_owner_shop_status_report, db, user))["summary"]]
 
 
+async def _shop_status_stages(db, user, _first, _last_day):
+    return (await _report(reports.get_owner_shop_status_report, db, user))["stage_status"]
+
+
 async def _weekly_trends(db, user, first, last):
     # Whole weeks, Monday to Sunday, so a week never shows part of its figures.
     monday = first - timedelta(days=first.weekday())
@@ -537,7 +541,17 @@ REPORT_DATA: list[DataSet] = [
     _figures("shop_status", "Shop status now", "One row: the totals of the Shop Status report.", ("shop_status:read",), _shop_status, [
         ("total_fabs", "FABs", NUMBER), ("total_sqft", "Total sq ft", NUMBER), ("total_linear_ft", "Total ln ft", NUMBER),
         ("total_stalled_over_14_days", "Stalled over 14 days", NUMBER), ("stage_count", "Stages", NUMBER),
-    ], ("total_fabs", "total_sqft", "total_linear_ft", "total_stalled_over_14_days", "stage_count"), "Shop status", fab=False),
+        ("avg_age_days", "Average age (days)", NUMBER, NO_TOTAL), ("max_age_days", "Oldest (days)", NUMBER, NO_TOTAL),
+    ], ("total_fabs", "total_sqft", "total_linear_ft", "total_stalled_over_14_days", "avg_age_days", "max_age_days", "stage_count"),
+             "Shop status", fab=False),
+    _figures("shop_status_stages", "Shop status by stage", "One row for each shop stage: FABs, their age and size. A FAB with work in two stages is in both.",
+             ("shop_status:read",), _shop_status_stages, [
+        ("stage", "Stage", CHOICE, {"display": stage_label}), ("fab_count", "FABs", NUMBER),
+        ("avg_age_days", "Average age (days)", NUMBER, NO_TOTAL), ("max_age_days", "Oldest (days)", NUMBER, NO_TOTAL),
+        ("stalled_over_14_days", "Stalled over 14 days", NUMBER), ("total_sqft", "Total sq ft", NUMBER),
+        ("total_linear_ft", "Total ln ft", NUMBER),
+    ], ("stage", "fab_count", "avg_age_days", "max_age_days", "stalled_over_14_days", "total_sqft", "total_linear_ft"),
+             "Shop status", fab=False),
     _figures("weekly_trends", "Install and template trends by week", "One row for each week, Monday to Sunday: FABs, revenue, GP, installs and templates.",
              ("install_template_trends:read",), _weekly_trends, [
         ("week_start", "Week starting", DATE), ("fabs_created", "FABs created", NUMBER), ("installs_completed", "Installs completed", NUMBER),
