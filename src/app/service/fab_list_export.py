@@ -510,6 +510,26 @@ FAB_EXPORT_LISTS["cnc"] = FabExportList(
 )
 
 
+def _est_shop_date(row: FabRow) -> str:
+    """Install to Schedule's Est Shop Date: the shop's date, else the date the plans end."""
+    return _date_field("shop_est_completion_date", "estimated_completion_date")(row) or "-"
+
+
+# Install to Schedule (GET /fabs/shop-est-completion; web: pages/jobs/roles/install-scheduling/InstallSchedulingPage.tsx)
+FAB_EXPORT_LISTS["install_to_schedule"] = FabExportList(
+    "install-to-schedule",
+    ("on_hold", "shop_est_completion_date", "fab_type", "fab_id", "job_no", "fab_info", "total_sq_ft", "revenue", "gp",
+     "install_scheduling_notes", "percent_complete", "shop_status"),
+    {
+        "shop_est_completion_date": ExportColumn("Est Shop Date", _est_shop_date),
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "revenue": _FAB_REVENUE_OR_DASH,
+        "gp": ExportColumn("GP", _install_gp),
+        "percent_complete": ExportColumn("% COMPLETE", _install_percent),
+    },
+)
+
+
 # ---- Cut List (web: pages/jobs/roles/production-coordinator/CutListTableWithCalculations.tsx) ----
 
 def _grouped(value: Any, decimals: int = 2, most: Optional[int] = None) -> str:

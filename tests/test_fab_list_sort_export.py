@@ -614,3 +614,21 @@ def test_widget_options_refuse_what_the_list_cannot_do():
     chosen = _widget_options(export_format="csv", scope="all", columns="fab_id,not_a_column,cnc_ln_ft")
     assert chosen.export == "all" and chosen.filename == "cnc-programming"
     assert chosen.skipped_columns == ["not_a_column"]
+
+
+def test_install_to_schedule_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "shop_est_completion_date": "2026-01-08T23:30:00-06:00", "estimated_completion_date": "2026-02-01T08:00:00",
+           "revenue": 1200.0, "gp": 0, "percentage_completion": 33.5, "shop_current_stage": "Edging",
+           "fab_notes": [{"stage": "install_scheduling", "note": "Call before coming"}]}
+    columns = "on_hold,shop_est_completion_date,fab_type,fab_id,total_sq_ft,revenue,gp,install_scheduling_notes,percent_complete,shop_status"
+    cells, skipped = _cells("install_to_schedule", columns, row)
+    assert skipped == []
+    assert cells == ["Active", "Jan 08, 2026", "STANDARD", "15961", "42", "1200", "", "Call before coming", "33.5%", "Edging"]
+    # No shop date: the date the plans end; neither: a dash.
+    assert _cells("install_to_schedule", "shop_est_completion_date", {**row, "shop_est_completion_date": None})[0] == ["Feb 01, 2026"]
+    blank, _ = _cells("install_to_schedule", "shop_est_completion_date,total_sq_ft,revenue,gp,percent_complete,shop_status", {"id": 1})
+    assert blank == ["-", "-", "-", "-", "-", "-"]
+    labels = export.FAB_EXPORT_LISTS["install_to_schedule"].columns
+    assert [labels[c].label for c in ("shop_est_completion_date", "percent_complete", "install_scheduling_notes")] == [
+        "Est Shop Date", "% COMPLETE", "Install Notes",
+    ]
