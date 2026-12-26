@@ -158,7 +158,9 @@ async def test_every_figure_opens_a_list_with_the_same_count(api, name):
 async def test_redo_analysis_summary_and_chart_are_aggregates_of_the_rows(api):
     data = await _get(api, "/reports/owner/redo-analysis", **_range(), top_n=50)
     summary, chart = data["summary"], data["series"]["redos_by_department"]
-    assert summary["ag_redo_fabs_period"] > 5
+    assert summary["ag_redo_fabs_period"] > 5 and summary["total_fabs"] > 5
+    months = data["redo_annual_summary"]
+    assert sum(row["total_number_of_fabs"] for row in months) > 5 and sum(row["total_number_of_ag_redo_fabs"] for row in months) > 5
     for rows in (chart, data["top_accounts_with_redo"], data["top_jobs_with_redo"]):
         assert sum(row["redo_count"] for row in rows) == summary["ag_redo_fabs_period"]
     # The table by department leaves out redos with no department; the chart shows them.

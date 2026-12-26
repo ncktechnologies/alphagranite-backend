@@ -21,7 +21,7 @@ from tests.fab_timeline_support import (
 ADMIN, SALES, INSTALLERS = 1, (2, 3), (4, 5, 6)
 ACTIVE, ON_HOLD, ARCHIVED, DELETED = 1, 0, 8, 9
 FAB_IDS = range(1001, 1161)
-SECTIONS = {1: "Cut Saw", 2: "Cut WJ", 3: "Edging", 4: "Miter", 5: "CNC", 6: "Resurfacing"}
+SECTIONS = {1: "Cut - Saw", 2: "Cut - WJ", 3: "Edging", 4: "Miter", 5: "CNC", 6: "Resurfacing"}
 STAGES = [
     "templating", "pre_draft_review", "drafting", "sales_ct", "slab_smith_request", "revisions", "final_programming",
     "cut_list", "shop", "shop", "shop", "install_scheduling", "install_completion",
