@@ -5,14 +5,14 @@ change, as they were at that moment (SOW M4 T1, R06: "which department turned
 ON HOLD on"). Both are nullable: older rows and system rows have none.
 
 Revision ID: 20261226_140000
-Revises: 20261222_100000
+Revises: 20261226_120100
 """
 import sqlalchemy as sa
 from alembic import op
 
 
 revision = "20261226_140000"
-down_revision = "20261222_100000"
+down_revision = "20261226_120100"
 branch_labels = None
 depends_on = None
 

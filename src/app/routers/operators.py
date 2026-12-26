@@ -36,6 +36,7 @@ from src.app.service.file import FileService
 from src.app.utils.config import get_settings
 from src.app.utils.helpers import success_response, app_now, to_app_tz, app_today
 from src.app.utils.timer_guards import assert_no_active_timer_session, assert_no_pending_shop_revision
+from src.app.utils.upload_limits import ensure_upload_within_limit
 
 
 router = APIRouter(
@@ -1709,19 +1710,7 @@ async def upload_operator_job_qa_file(
     # Validate every file before saving any, so a bad one doesn't leave a partial upload.
     for upload in file:
         # Check file size in chunks, then rewind.
-        file_size = 0
-        chunk_size = 1024 * 1024
-        while True:
-            chunk = await upload.read(chunk_size)
-            if not chunk:
-                break
-            file_size += len(chunk)
-            if file_size > settings.MAX_UPLOAD_SIZE:
-                raise HTTPException(
-                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                    detail=f"File too large. Maximum size is {settings.MAX_UPLOAD_SIZE} bytes",
-                )
-        await upload.seek(0)
+        await ensure_upload_within_limit(upload, settings.MAX_UPLOAD_SIZE)
 
         # Validate extension against configured allow-list.
         if upload.filename:
