@@ -8,6 +8,7 @@ from urllib.parse import quote
 
 from src.app.database.user import User
 from src.app.database.file import File as FileModel
+from src.app.service import audit
 from src.app.service.file import FileService
 from src.app.service.pdf_clean_copy import pdf_to_serve
 from src.app.utils.config import get_db, get_settings
@@ -112,6 +113,11 @@ async def upload_file(
         request=request
     )
     
+    if job_id is not None:
+        # Without a job the file belongs to nothing yet: attaching it to a FAB is what gets recorded.
+        await audit.record_files(db, current_user, audit.FILE_ADD, [file_data["id"]], job_id=job_id)
+        await db.commit()
+
     # Fix ownership and permissions using absolute path
     # file_data["file_path"] is relative like "jobs/uuid.jpg"
     # Construct absolute path
@@ -175,7 +181,8 @@ async def delete_file(
     result = await call_service(
         FileService.delete_file,
         db=db,
-        file_id=file_id
+        file_id=file_id,
+        user=current_user,
     )
     
     if not result:

@@ -1038,6 +1038,9 @@ async def manage_shop_cut_plan_timer(
         )
         active_session = active_result.scalars().first()
 
+        changes = audit.ChangeLog(db, current_user, fab_id=plan.fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
+        changes.watch(plan, fields=("work_percentage", "actual_start_date", "actual_end_date"))
+
         if action == "start":
             if active_session:
                 raise HTTPException(status_code=400, detail="An active timer session already exists")
@@ -1055,6 +1058,7 @@ async def manage_shop_cut_plan_timer(
             )
             db.add(session)
             await db.flush()
+            changes.created(session, fields=audit.TIMER_FIELDS, lead=True)
 
             db.add(
                 ShopCutPlanTimerEvent(
@@ -1186,6 +1190,7 @@ async def manage_shop_cut_plan_timer(
         plan.updated_at = app_now()
         plan.updated_by = current_user.id
 
+        await changes.save_timer("Shop plan", action, person_id=plan.user_id, extra={"note": payload.note})
         await db.commit()
 
         return {

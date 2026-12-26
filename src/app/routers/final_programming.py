@@ -93,7 +93,12 @@ async def create_final_programming(
         notes=payload.notes,
     )
 
+    previous = await audit.latest_by_fab(db, FinalProgramming, [payload.fab_id])
     db.add(final_programming)
+    changes = audit.ChangeLog(db, current_user, fab_id=payload.fab_id).created(
+        final_programming, fields=payload.model_fields_set, replaces=previous.get(payload.fab_id)
+    )
+    await changes.save_action("final_programming_assign", f"Final programming assigned for FAB {payload.fab_id}")
     await db.commit()
     await db.refresh(final_programming)
 
@@ -142,6 +147,7 @@ async def update_final_programming_record(
                 db, [final_programming.fab_id], ["final_programming"], new_assignee_id=payload.drafter_id
             )
 
+    changes = audit.ChangeLog(db, current_user, fab_id=final_programming.fab_id).watch(final_programming)
     update_data = payload.model_dump(exclude_unset=True)
     for field, value in update_data.items():
         setattr(final_programming, field, value)
@@ -149,6 +155,7 @@ async def update_final_programming_record(
     final_programming.updated_at = app_now()
     final_programming.updated_by = current_user.id
 
+    await changes.save_action("final_programming_update", f"Final programming changed for FAB {final_programming.fab_id}")
     await db.commit()
     await db.refresh(final_programming)
 
@@ -207,6 +214,7 @@ async def update_final_programming_by_fab_id(
                 db, [final_programming.fab_id], ["final_programming"], new_assignee_id=payload.drafter_id
             )
 
+    changes = audit.ChangeLog(db, current_user, fab_id=final_programming.fab_id).watch(final_programming)
     update_data = payload.model_dump(exclude_unset=True)
     update_data.pop("fab_id", None)
     for field, value in update_data.items():
@@ -215,6 +223,7 @@ async def update_final_programming_by_fab_id(
     final_programming.updated_at = app_now()
     final_programming.updated_by = current_user.id
 
+    await changes.save_action("final_programming_update", f"Final programming changed for FAB {final_programming.fab_id}")
     await db.commit()
     await db.refresh(final_programming)
 
@@ -263,6 +272,8 @@ async def manage_programming_session(
 
     session = None
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
+    changes.watch(fab)
     if action == "start":
         # Prevent starting if any running timer exists across all session types
         if not getattr(current_user, "is_super_admin", False):
@@ -284,6 +295,7 @@ async def manage_programming_session(
         )
         db.add(session)
         await db.flush()
+        changes.created(session, fields=audit.TIMER_FIELDS, lead=True)
 
         db.add(
             FinalProgrammingSessionNote(
@@ -429,6 +441,11 @@ async def manage_programming_session(
             detail=f"Invalid action: {action}. Must be 'start', 'pause', 'resume', or 'end'"
         )
     
+    await changes.save_timer("Final Programming", action, person_id=session.user_id, extra={
+        "note": note_value,
+        "sqft_completed": session_data.sqft_completed,
+        "work_percentage_done": session_data.work_percentage_done,
+    })
     await db.commit()
     
     return {

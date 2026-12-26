@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -54,6 +55,9 @@ async def create_resurface_scheduling(
         created_at=app_now()
     )
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id)
+    changes.created(resurface_scheduling, fields=resurface_data.model_fields_set).watch(fab)
+
     # Update fab stage
     await assert_no_running_timers_for_stage_move(db, fab, "resurface_scheduling")
     fab.current_stage = "resurface_scheduling"
@@ -61,6 +65,7 @@ async def create_resurface_scheduling(
     fab.updated_by = current_user.id
     
     db.add(resurface_scheduling)
+    await changes.save_action("resurface_scheduling_create", f"Resurfacing schedule added for FAB {fab.id}")
     await db.commit()
     await db.refresh(resurface_scheduling)
     
@@ -100,6 +105,7 @@ async def update_resurface_scheduling(
     if not resurface_scheduling:
         raise error_response("Resurface Scheduling not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=resurface_scheduling.fab_id).watch(resurface_scheduling)
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
     for key, value in update_dict.items():
@@ -113,6 +119,7 @@ async def update_resurface_scheduling(
         fab_result = await db.execute(select(Fab).where(Fab.id == resurface_scheduling.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            changes.watch(fab)
             # If resurface is complete and shop date is scheduled, move to install_scheduling
             if fab.shop_date_schedule:
                 await assert_no_running_timers_for_stage_move(db, fab, "install_scheduling")
@@ -125,6 +132,11 @@ async def update_resurface_scheduling(
             fab.updated_at = app_now()
             fab.updated_by = current_user.id
     
+    completed = update_dict.get("is_completed") is True
+    await changes.save_action(
+        "resurface_scheduling_complete" if completed else "resurface_scheduling_update",
+        f"Resurfacing schedule {'completed' if completed else 'changed'} for FAB {resurface_scheduling.fab_id}",
+    )
     await db.commit()
     await db.refresh(resurface_scheduling)
     

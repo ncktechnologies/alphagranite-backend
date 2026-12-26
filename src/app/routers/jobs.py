@@ -492,6 +492,9 @@ async def upload_job_media(
         except Exception as e:
             errors.append(f"{file.filename}: {str(e)}")
 
+    await audit.record_files(
+        db, current_user, audit.FILE_ADD, [uploaded["name"] for uploaded in uploaded_files], place="Job Media", job_id=job_id
+    )
     await db.commit()
 
     if uploaded_files:
@@ -692,6 +695,7 @@ async def delete_job_media(
         except Exception as e:
             return error_response(f"Failed to delete file: {str(e)}", 500)
     
+    await audit.record_files(db, current_user, audit.FILE_REMOVE, [file.name], place="Job Media", job_id=job_id)
     # Delete from database
     await db.delete(file)
     await db.commit()
@@ -963,6 +967,10 @@ async def add_job_note(
     )
     
     db.add(new_note)
+    await audit.record_change(
+        db, current_user, audit.JOB_TABLE, job_id, {"note": None}, {"note": new_note.note},
+        "job_note_create", f"Note added to job {job.job_number or job_id}",
+    )
     await db.commit()
     await db.refresh(new_note)
     

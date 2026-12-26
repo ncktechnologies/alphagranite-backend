@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -53,6 +54,9 @@ async def create_wj_scheduling(
         created_at=app_now()
     )
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id)
+    changes.created(wj_scheduling, fields=wj_data.model_fields_set).watch(fab)
+
     # Update fab stage
     await assert_no_running_timers_for_stage_move(db, fab, "wj_schedulings")
     fab.current_stage = "wj_schedulings"
@@ -60,6 +64,7 @@ async def create_wj_scheduling(
     fab.updated_by = current_user.id
     
     db.add(wj_scheduling)
+    await changes.save_action("wj_scheduling_create", f"WJ schedule added for FAB {fab.id}")
     await db.commit()
     await db.refresh(wj_scheduling)
     
@@ -99,6 +104,7 @@ async def update_wj_scheduling(
     if not wj_scheduling:
         raise error_response("WJ Scheduling not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=wj_scheduling.fab_id).watch(wj_scheduling)
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
     for key, value in update_dict.items():
@@ -107,6 +113,11 @@ async def update_wj_scheduling(
     wj_scheduling.updated_at = app_now()
     wj_scheduling.updated_by = current_user.id
     
+    completed = update_dict.get("is_completed") is True
+    await changes.save_action(
+        "wj_scheduling_complete" if completed else "wj_scheduling_update",
+        f"WJ schedule {'completed' if completed else 'changed'} for FAB {wj_scheduling.fab_id}",
+    )
     await db.commit()
     await db.refresh(wj_scheduling)
     

@@ -1,8 +1,9 @@
+import logging
 import os
 import uuid
 import shutil
 from datetime import datetime
-from sqlalchemy import select, func
+from sqlalchemy import func, literal, select
 from sqlalchemy.orm import Session
 from typing import Optional, Dict, Any, List
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -12,7 +13,39 @@ from fastapi import UploadFile, HTTPException, status, Request
 from src.app.database.file import File
 from src.app.database.user import User
 from src.app.utils.helpers import app_now
+from src.app.interface.generated_schemas import (
+    CNCDrafting, Drafting, FinalProgramming, InstallCompletion, Revision, SalesCT, ShopRevision, SlabSmith,
+)
+from src.app.service import audit
 from src.app.service.pdf_clean_copy import remove_clean_copy, schedule_clean_copy
+
+
+logger = logging.getLogger(__name__)
+
+# Records that keep their files as a list of ids: (record, the name staff know the place by).
+_FILE_LISTS = (
+    (Drafting, "Drafting"), (SlabSmith, "SlabSmith"), (CNCDrafting, "CNC Programming"),
+    (FinalProgramming, "Final Programming"), (SalesCT, "SCT"), (Revision, "Revision"),
+    (ShopRevision, "Shop Revision"), (InstallCompletion, "Install Completion"),
+)
+
+
+async def _record_file_removal(db: AsyncSession, user: Any, file: File) -> None:
+    """Audit entry for a deleted file, on the FAB or job it belonged to (none for other files)."""
+    fab_id, place = file.fab_id, None
+    if fab_id is None and file.job_id is None:
+        try:
+            async with db.begin_nested():
+                for model, name in _FILE_LISTS:
+                    fab_id = (await db.execute(
+                        select(model.fab_id).where((literal(",") + model.file_ids + ",").like(f"%,{file.id},%")).limit(1)
+                    )).scalar_one_or_none()
+                    if fab_id is not None:
+                        place = name
+                        break
+        except Exception:
+            logger.exception("Could not find what file %s belongs to", file.id)
+    await audit.record_files(db, user, audit.FILE_REMOVE, [file.name], place=place, fab_id=fab_id, job_id=file.job_id)
 
 
 class FileService:
@@ -180,13 +213,14 @@ class FileService:
         )
         
     @staticmethod
-    async def delete_file(db: AsyncSession, file_id: int) -> bool:
+    async def delete_file(db: AsyncSession, file_id: int, user: Any = None) -> bool:
         """
         Delete a file from the server and database
         
         Args:
             db: Database session
             file_id: The ID of the file to delete
+            user: Who is deleting it, for the audit log
             
         Returns:
             True if successful, False otherwise
@@ -214,6 +248,8 @@ class FileService:
             pass
         remove_clean_copy(full_path)
         
+        await _record_file_removal(db, user, file)
+
         # Delete file from database
         await db.delete(file)
         await db.commit()

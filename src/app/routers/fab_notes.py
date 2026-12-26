@@ -14,6 +14,7 @@ from src.app.interface.business_schemas import (
 )
 from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service import audit
 from src.app.utils.helpers import app_now, to_app_tz
 
 router = APIRouter()
@@ -124,6 +125,9 @@ async def create_fab_note(
     )
     
     db.add(fab_note)
+    await audit.ChangeLog(db, current_user, fab_id=fab_note.fab_id).created(
+        fab_note, "fab_note_create", f"Note added to FAB {fab_note.fab_id}"
+    ).save()
     await db.commit()
     await db.refresh(fab_note)
     
@@ -162,6 +166,9 @@ async def update_fab_note(
     if not fab_note:
         raise error_response("FAB note not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_note.fab_id).watch(
+        fab_note, "fab_note_update", f"Note changed on FAB {fab_note.fab_id}"
+    )
     # Update fields
     if note_data.note:
         fab_note.note = note_data.note
@@ -171,6 +178,7 @@ async def update_fab_note(
     fab_note.updated_at = app_now()
     fab_note.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab_note)
     
@@ -209,8 +217,12 @@ async def delete_fab_note(
     if not fab_note:
         raise error_response("FAB note not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_note.fab_id).deleted(
+        fab_note, "fab_note_delete", f"Note deleted from FAB {fab_note.fab_id}"
+    )
     # Delete the note
     await db.delete(fab_note)
+    await changes.save()
     await db.commit()
     
     return None
