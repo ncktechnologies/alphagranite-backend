@@ -1,4 +1,5 @@
 from datetime import datetime, date, timedelta
+from dataclasses import dataclass
 from typing import List, Literal, Optional
 from decimal import Decimal
 import logging
@@ -1647,6 +1648,14 @@ async def get_fabs(
     }
 
 
+# sort_by on the FAB widgets that have their own endpoint.
+_WIDGET_SORT_BY_HELP = (
+    "Sort the whole filtered list by a column (the same names GET /fabs takes, e.g. fab_id, fab_type, "
+    "job_no, total_sq_ft, cnc_linft; with sort_dir) or a fixed order ('on_hold_first', 'on_hold_last', "
+    "'fab_id_desc'). Without it the widget's own order is kept."
+)
+
+
 @router.get("/fabs/cnc-widget")
 async def get_fabs_for_cnc_widget(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
@@ -1676,6 +1685,12 @@ async def get_fabs_for_cnc_widget(
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
+    sort_by: Optional[str] = Query(None, description=_WIDGET_SORT_BY_HELP),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1695,13 +1710,6 @@ async def get_fabs_for_cnc_widget(
         None,
     )
 
-    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
-        return {
-            "success": True,
-            "message": "FABs retrieved successfully",
-            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
-        }
-
     # Step 2: Build latest templating subquery
     latest_templating = (
         select(Templating)
@@ -1710,6 +1718,18 @@ async def get_fabs_for_cnc_widget(
         .limit(1)
         .lateral("latest_templating")
     )
+
+    # Check the sort and export options before touching the list.
+    options = _fab_widget_options("cnc", sort_by, sort_dir, export_format, scope, columns, headers, latest_templating)
+
+    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
+        if options.export:
+            return _empty_fab_widget_export(options)
+        return {
+            "success": True,
+            "message": "FABs retrieved successfully",
+            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
+        }
 
     # Step 3: Build main query
     search_filter = None
@@ -1771,33 +1791,22 @@ async def get_fabs_for_cnc_widget(
         )
 
     # Step 4: Apply pagination and ordering
-    query = _apply_pagination_and_ordering(query, skip, limit, current_stage, latest_templating)
+    def stage_order(ordered_query, page_skip, page_limit):
+        return _apply_pagination_and_ordering(ordered_query, page_skip, page_limit, current_stage, latest_templating)
+
+    if options.export == "all":
+        return await _export_all_fab_widget(db, query, options, stage_order, latest_templating, _hydrate_shop_widget_rows)
+
+    query = _page_fab_widget(query, options, skip, limit, stage_order)
 
     result = await db.execute(query)
     rows = result.all()
 
-    # Step 5: Convert rows to dictionaries
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    # Steps 5-6.1: Convert rows to dictionaries and batch load their related data and plans
+    fabs = await _hydrate_shop_widget_rows(db, rows)
 
-    # Step 6: Batch load related data
-    await _batch_load_fab_related_data(db, fabs)
-
-    # Step 6.1: Batch load plans and attach per FAB
-    fab_ids = [f["id"] for f in fabs]
-    plans_map = await get_plans_map_for_fabs(db, fab_ids)
-    for f in fabs:
-        plans = plans_map.get(f["id"], [])
-        f["plans"] = plans
-
-        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
-        f["estimated_completion_date"] = estimated_completion_date
-        f["percentage_completion"] = percentage_completion
-        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
-            f.get("shop_est_completion_date"),
-            plans,
-            f.get("shop_est_completion_cleared_at"),
-        )
-        f["shop_current_stage"] = _get_shop_current_stage(plans)
+    if options.export == "page":
+        return _fab_widget_page_export(options, fabs)
 
     # Step 7: Get total count
     count_query = select(func.count(Fab.id)).select_from(Fab)
@@ -4698,6 +4707,103 @@ async def _hydrate_fab_list_rows(db: AsyncSession, rows) -> List[dict]:
     return fabs
 
 
+# ---- Sort and export for the FAB widgets that have their own endpoint (CNC, Install to Schedule) ----
+
+
+@dataclass(frozen=True)
+class _FabWidgetOptions:
+    """What a widget request asked for on top of its filters: a sort and/or a CSV export."""
+    sort_by: Optional[str]
+    order_by: Optional[list]
+    export: Optional[str]  # None (JSON), "page" or "all"
+    columns: list
+    skipped_columns: list
+    filename: str
+
+
+def _fab_widget_options(
+    list_key: str, sort_by: Optional[str], sort_dir: Optional[str], export_format: Optional[str],
+    scope: Optional[str], columns: Optional[str], headers: Optional[str], latest_templating,
+) -> _FabWidgetOptions:
+    """Validated sort and export options; 400 for an unknown sort column, direction, format or scope."""
+    order_by, _ = _fab_list_order_by(sort_by, sort_dir, latest_templating)
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_set = fab_export_list(list_key)
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
+    return _FabWidgetOptions(sort_by, order_by, export, export_columns, skipped_columns, export_set.filename)
+
+
+def _page_fab_widget(query, options: _FabWidgetOptions, skip: int, limit: Optional[int], own_order):
+    """One page of a widget query (``limit=None``: every row) in the requested sort.
+
+    With no sort the widget's own order applies, through ``own_order(query, skip, limit)``;
+    FAB id breaks ties there so pages and the export agree on rows the order leaves equal.
+    """
+    if options.order_by:
+        return query.order_by(*options.order_by).offset(skip).limit(limit)
+    if options.sort_by in SORT_ORDERS:
+        return query.order_by(*SORT_ORDERS[options.sort_by]).offset(skip).limit(limit)
+    return own_order(query, skip, limit).order_by(Fab.id.asc())
+
+
+async def _export_all_fab_widget(db: AsyncSession, query, options: _FabWidgetOptions, own_order, latest_templating, hydrate):
+    """CSV of every FAB the widget query matches, in the order its pages are in."""
+    ids_query = _page_fab_widget(query.with_only_columns(Fab.id), options, 0, None, own_order)
+    matching = (await db.execute(
+        select(func.count()).select_from(ids_query.order_by(None).subquery())
+    )).scalar() or 0
+    ensure_within_export_limit(matching)
+    export_ids = list((await db.execute(ids_query)).scalars().all())
+    return csv_response(
+        options.filename,
+        stream_csv(options.columns, _fab_export_batches(db, export_ids, latest_templating, hydrate)),
+        options.skipped_columns,
+        row_count=len(export_ids),
+    )
+
+
+def _fab_widget_page_export(options: _FabWidgetOptions, fabs: List[dict]):
+    """CSV of the page that was asked for."""
+    return csv_response(
+        options.filename, stream_csv(options.columns, _one_export_batch(fabs)), options.skipped_columns,
+        row_count=len(fabs),
+    )
+
+
+def _empty_fab_widget_export(options: _FabWidgetOptions):
+    return csv_response(
+        options.filename, stream_csv(options.columns, _no_export_batches()), options.skipped_columns, row_count=0,
+    )
+
+
+async def _hydrate_shop_widget_rows(db: AsyncSession, rows) -> List[dict]:
+    """Widget rows as the dictionaries the CNC and Install to Schedule lists return."""
+    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    await _batch_load_fab_related_data(db, fabs)
+
+    fab_ids = [f["id"] for f in fabs]
+    plans_map = await get_plans_map_for_fabs(db, fab_ids)
+    for f in fabs:
+        plans = plans_map.get(f["id"], [])
+        f["plans"] = plans
+
+        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
+        f["estimated_completion_date"] = estimated_completion_date
+        f["percentage_completion"] = percentage_completion
+        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
+            f.get("shop_est_completion_date"),
+            plans,
+            f.get("shop_est_completion_cleared_at"),
+        )
+        f["shop_current_stage"] = _get_shop_current_stage(plans)
+    return fabs
+
+
 async def _no_export_batches():
     for batch in ():
         yield batch
@@ -4707,11 +4813,14 @@ async def _one_export_batch(rows: List[dict]):
     yield rows
 
 
-async def _fab_export_batches(db: AsyncSession, fab_ids: List[int], latest_templating):
+async def _fab_export_batches(
+    db: AsyncSession, fab_ids: List[int], latest_templating, hydrate=_hydrate_fab_list_rows,
+):
     """The FABs to export, a batch at a time and in the order of ``fab_ids``.
 
     Runs while the file is being sent, on the request's own session so the same
-    deleted/archived visibility applies as for the list.
+    deleted/archived visibility applies as for the list. ``hydrate`` is the list's own
+    row loader, so a cell is built from what that list returns.
     """
     try:
         for start in range(0, len(fab_ids), EXPORT_BATCH_SIZE):
@@ -4720,7 +4829,7 @@ async def _fab_export_batches(db: AsyncSession, fab_ids: List[int], latest_templ
                 _fab_list_detail_select(latest_templating).where(Fab.id.in_(chunk))
             )).all()
             rows_by_id = {row[0].id: row for row in rows}
-            yield await _hydrate_fab_list_rows(db, [rows_by_id[i] for i in chunk if i in rows_by_id])
+            yield await hydrate(db, [rows_by_id[i] for i in chunk if i in rows_by_id])
             # Keep memory flat on long exports: the rows are plain dictionaries by now.
             db.expunge_all()
     finally:

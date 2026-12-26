@@ -496,6 +496,20 @@ FAB_EXPORT_LISTS["install_scheduled"] = FabExportList(
 )
 
 
+# ---- Widgets with their own endpoint: the column set is fixed by the endpoint, not by ?list= ----
+
+# CNC Programming (GET /fabs/cnc-widget; web: pages/jobs/roles/cnc/CNCPage.tsx)
+FAB_EXPORT_LISTS["cnc"] = FabExportList(
+    "cnc-programming",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "cnc_notes", "cnc_operator", "timer_status", "cnc_ln_ft"),
+    {
+        "cnc_operator": ExportColumn("CNC Programmer", lambda row: _nested(row, "cnc_data", "drafter_name") or "-"),
+        "timer_status": ExportColumn("CNC Status", timer_status("cnc_session")),
+        "cnc_ln_ft": ExportColumn("CNC LIN FT", lambda row: _number_or_dash(row.get("cnc_linft"))),
+    },
+)
+
+
 # ---- Cut List (web: pages/jobs/roles/production-coordinator/CutListTableWithCalculations.tsx) ----
 
 def _grouped(value: Any, decimals: int = 2, most: Optional[int] = None) -> str:
