@@ -6,6 +6,7 @@ from sqlalchemy import select
 import logging
 from datetime import datetime, timedelta
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -37,6 +38,9 @@ from src.app.utils.timer_guards import assert_no_active_timer_session, assert_no
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# What an assignment sets; the rest of the record is filled in while the work is done.
+_ASSIGNMENT_FIELDS = ("drafter_id", "scheduled_start_date", "scheduled_end_date", "total_sqft_required_to_draft")
 
 
 def strip_timezone(dt: datetime) -> datetime:
@@ -78,6 +82,7 @@ async def manage_drafting_session(
     )
     active_session = active_session_result.scalars().first()
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
     if action == "start":
         is_revision = getattr(session_data, "is_revision", False)
         if active_session and not is_revision:
@@ -102,6 +107,7 @@ async def manage_drafting_session(
         )
         db.add(session)
         await db.flush()
+        changes.created(session, fields=audit.TIMER_FIELDS)
         
         # Create session note
         note = DraftingSessionNote(
@@ -301,6 +307,7 @@ async def manage_drafting_session(
             detail=f"Invalid action: {action}. Must be 'start', 'pause', 'resume', 'on_hold', or 'end'"
         )
     
+    await changes.save_timer("Drafting", action, person_id=session.drafter_id, extra={"note": session_data.note})
     await db.commit()
     await db.refresh(session)
     
@@ -522,6 +529,8 @@ async def create_drafting(
         db, fab_ids, ["drafting", "final_programming"], new_assignee_id=drafting_data.drafter_id
     )
     
+    previous = await audit.latest_by_fab(db, Drafting, fab_ids)
+    changes = audit.ChangeLog(db, current_user)
     # Create drafting entries for all items
     drafting_entries = []
     for item in drafting_data.items:
@@ -547,7 +556,9 @@ async def create_drafting(
         )
         drafting_entries.append(drafting)
         db.add(drafting)
+        changes.created(drafting, fab_id=item.fab_id, fields=_ASSIGNMENT_FIELDS, replaces=previous.get(item.fab_id))
     
+    await changes.save_action("drafting_assign", lambda fab_id: f"Drafting assigned for FAB {fab_id}")
     await db.commit()
     
     # Refresh all entries
@@ -577,6 +588,7 @@ async def update_drafting(
         raise error_response("Drafting not found", 404)
     
     drafting, fab = row
+    changes = audit.ChangeLog(db, current_user, fab_id=drafting.fab_id).watch(drafting).watch(fab)
     
     # Get update data
     update_data = drafting_data.model_dump(exclude_unset=True)
@@ -647,6 +659,10 @@ async def update_drafting(
     drafting.updated_at = app_now()
     drafting.updated_by = current_user.id
     
+    await changes.save_action(
+        "drafting_complete" if is_complete else "drafting_update",
+        f"Drafting {'completed' if is_complete else 'changed'} for FAB {drafting.fab_id}",
+    )
     await db.commit()
     
     await db.refresh(drafting)
@@ -683,6 +699,7 @@ async def submit_draft_for_review(
     if not drafting:
         raise error_response("Drafting not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=drafting.fab_id).watch(drafting)
     # Update drafting with submission data
     drafting.total_sqft_drafted = total_sqft_drafted
     drafting.no_of_piece_drafted = no_of_piece_drafted
@@ -697,6 +714,7 @@ async def submit_draft_for_review(
         fab_result = await db.execute(select(Fab).where(Fab.id == drafting.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            changes.watch(fab)
             await assert_no_running_timers_for_stage_move(db, fab, "sales_check")
             fab.current_stage = "sales_check"  # Move to sales check after drafting
             fab.next_stage = "cut_list"  # Next will be cut_list (or revision if needed)
@@ -706,6 +724,7 @@ async def submit_draft_for_review(
     drafting.updated_at = app_now()
     drafting.updated_by = current_user.id
     
+    await changes.save_action("drafting_submit", f"Drafting submitted for review for FAB {drafting.fab_id}")
     await db.commit()
     await db.refresh(drafting)
     
@@ -770,6 +789,9 @@ async def add_file_to_drafting(
     if not drafting:
         raise error_response("Drafting not found", 404)
     
+    if str(file_id) not in (drafting.file_ids or "").split(","):
+        await audit.record_files(db, current_user, audit.FILE_ADD, [file_id], place="Drafting", fab_id=drafting.fab_id)
+
     # Add file ID to comma-separated list
     if drafting.file_ids:
         file_ids_list = drafting.file_ids.split(',')
@@ -809,6 +831,7 @@ async def delete_file_from_drafting(
     if drafting.file_ids:
         file_ids_list = drafting.file_ids.split(',')
         if str(file_id) in file_ids_list:
+            await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="Drafting", fab_id=drafting.fab_id)
             file_ids_list.remove(str(file_id))
             drafting.file_ids = ','.join(file_ids_list) if file_ids_list else None
     
@@ -821,6 +844,9 @@ async def delete_file_from_drafting(
 
 
 # ============ PRE-DRAFT REVIEW ENDPOINTS ============
+
+_REVIEW_FIELDS = ("draft_notes", "is_redrafting_needed", "is_completed")
+
 
 @router.post("/pre-draft-review", response_model=SuccessResponse[PreDraftReviewResponse], status_code=201)
 async def create_pre_draft_review(
@@ -836,6 +862,7 @@ async def create_pre_draft_review(
     if not fab:
         raise error_response("Fab not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id)
     # Handle draft_notes - keep as string or convert to empty string
     draft_notes_value = ""
     if review_data.draft_notes:
@@ -857,6 +884,7 @@ async def create_pre_draft_review(
     )
     
     db.add(review)
+    changes.created(review, fields=_REVIEW_FIELDS).watch(fab)
     
     # If review is completed, advance fab — skip drafting when not needed.
     if review_data.is_completed:
@@ -877,6 +905,7 @@ async def create_pre_draft_review(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save_action("pre_draft_review_create", f"Pre-draft review added for FAB {fab.id}")
     await db.commit()
     await db.refresh(review)
     
@@ -909,6 +938,7 @@ async def mark_predraft_review_completed(
     if not fab:
         raise error_response("Associated fab not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(review).watch(fab)
     if is_completed:
         from src.app.routers.fabs import get_next_stage
         review.is_redrafting_needed = 0
@@ -937,6 +967,10 @@ async def mark_predraft_review_completed(
     review.updated_at = app_now()
     review.updated_by = current_user.id
     
+    await changes.save_action(
+        "pre_draft_review_complete" if is_completed else "pre_draft_review_update",
+        f"Pre-draft review {'completed' if is_completed else 'changed'} for FAB {fab.id}",
+    )
     await db.commit()
     
     return success_response(None, "Pre-draft review marked as completed and fab moved to drafting")
@@ -960,6 +994,7 @@ async def set_predraft_to_redraft(
     if not review:
         raise error_response("Pre-draft review not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=review.fab_id).watch(review)
     # Mark as needs redrafting
     review.is_redrafting_needed = 1
     review.draft_notes = redraft_notes  # Store as string
@@ -971,12 +1006,14 @@ async def set_predraft_to_redraft(
     fab = fab_result.scalar_one_or_none()
     
     if fab:
+        changes.watch(fab)
         await assert_no_running_timers_for_stage_move(db, fab, "templating")
         fab.current_stage = "templating"
         fab.next_stage = "pre_draft_review"
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save_action("pre_draft_review_redraft", f"Pre-draft review sent back for templating for FAB {review.fab_id}")
     await db.commit()
     
     return success_response(None, "Pre-draft review set to redraft successfully")

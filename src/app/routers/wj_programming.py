@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -59,6 +60,9 @@ async def create_wj_programming(
         created_at=app_now()
     )
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id)
+    changes.created(wj_programming, fields=wj_data.model_fields_set).watch(fab)
+
     # Update fab stage
     await assert_no_running_timers_for_stage_move(db, fab, "wj_programmings")
     fab.current_stage = "wj_programmings"
@@ -66,6 +70,7 @@ async def create_wj_programming(
     fab.updated_by = current_user.id
     
     db.add(wj_programming)
+    await changes.save_action("wj_programming_create", f"WJ programming added for FAB {fab.id}")
     await db.commit()
     await db.refresh(wj_programming)
     
@@ -105,6 +110,7 @@ async def update_wj_programming(
     if not wj_programming:
         raise error_response("WJ Programming not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=wj_programming.fab_id).watch(wj_programming)
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
     for key, value in update_dict.items():
@@ -113,6 +119,11 @@ async def update_wj_programming(
     wj_programming.updated_at = app_now()
     wj_programming.updated_by = current_user.id
     
+    completed = update_dict.get("is_completed") is True
+    await changes.save_action(
+        "wj_programming_complete" if completed else "wj_programming_update",
+        f"WJ programming {'completed' if completed else 'changed'} for FAB {wj_programming.fab_id}",
+    )
     await db.commit()
     await db.refresh(wj_programming)
     

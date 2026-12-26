@@ -6,6 +6,7 @@ from datetime import datetime
 from src.app.database import get_db
 from src.app.database.fab import Fab
 from src.app.database.slab_smith import SlabSmithSession, SlabSmithSessionNote
+from src.app.service import audit
 from src.app.service.user_names import user_names_by_id
 from src.app.database.user import User
 from src.app.interface.business_schemas import SlabSmithSessionUpdate
@@ -56,6 +57,8 @@ async def manage_slabsmith_session(
 
     session = None
     
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
+    changes.watch(fab)
     if action == "start":
         if active_session:
             raise HTTPException(
@@ -77,6 +80,7 @@ async def manage_slabsmith_session(
         )
         db.add(session)
         await db.flush()
+        changes.created(session, fields=audit.TIMER_FIELDS, lead=True)
 
         db.add(
             SlabSmithSessionNote(
@@ -223,6 +227,11 @@ async def manage_slabsmith_session(
             detail=f"Invalid action: {action}. Must be 'start', 'pause', 'resume', or 'end'"
         )
     
+    await changes.save_timer("SlabSmith", action, person_id=session.user_id, extra={
+        "note": note_value,
+        "sqft_completed": session_data.sqft_completed,
+        "work_percentage_done": session_data.work_percentage_done,
+    })
     await db.commit()
     
     return {

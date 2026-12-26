@@ -6,6 +6,7 @@ from sqlalchemy import select
 import logging
 from datetime import datetime
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -33,6 +34,9 @@ from src.app.utils.timer_guards import assert_no_active_timer_session, assert_no
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
+
+# What an assignment sets; the rest of the record is filled in while the work is done.
+_ASSIGNMENT_FIELDS = ("drafter_id", "scheduled_start_date", "scheduled_end_date", "total_sqft_required_to_draft")
 
 
 def _should_move_fab_to_shop_after_cnc_completion(fab: Fab, cnc_completed: bool) -> bool:
@@ -80,6 +84,7 @@ async def manage_cnc_session(
     )
     active_session = active_session_result.scalars().first()
 
+    changes = audit.ChangeLog(db, current_user, fab_id=fab_id).watch(active_session, fields=audit.TIMER_FIELDS)
     if action == "start":
         is_revision = getattr(session_data, "is_revision", False)
         if active_session and not is_revision:
@@ -115,6 +120,7 @@ async def manage_cnc_session(
         )
         db.add(session)
         await db.flush()
+        changes.created(session, fields=audit.TIMER_FIELDS)
 
         note = CNCDraftingSessionNote(
             session_id=session.id,
@@ -279,6 +285,7 @@ async def manage_cnc_session(
             detail=f"Invalid action: {action}. Must be 'start', 'pause', 'resume', 'on_hold', or 'end'",
         )
 
+    await changes.save_timer("CNC", action, person_id=session.drafter_id, extra={"note": session_data.note})
     await db.commit()
     await db.refresh(session)
 
@@ -481,6 +488,7 @@ async def create_cnc_drafting(
         db, fab_ids, ["cnc"], new_assignee_id=drafting_data.drafter_id
     )
 
+    changes = audit.ChangeLog(db, current_user)
     entries = []
     created_count = 0
     updated_count = 0
@@ -488,6 +496,7 @@ async def create_cnc_drafting(
         existing = existing_by_fab.get(item.fab_id)
 
         if existing:
+            changes.watch(existing, fab_id=item.fab_id, fields=_ASSIGNMENT_FIELDS)
             existing.drafter_id = drafting_data.drafter_id
             existing.scheduled_start_date = strip_timezone(item.scheduled_start_date)
             existing.scheduled_end_date = strip_timezone(item.scheduled_end_date)
@@ -508,10 +517,12 @@ async def create_cnc_drafting(
                 created_at=strip_timezone(app_now()),
             )
             db.add(cnc)
+            changes.created(cnc, fab_id=item.fab_id, fields=_ASSIGNMENT_FIELDS)
             created_count += 1
 
         entries.append(cnc)
 
+    await changes.save_action("cnc_assign", lambda fab_id: f"CNC programming assigned for FAB {fab_id}")
     await db.commit()
 
     for cnc in entries:
@@ -543,6 +554,7 @@ async def update_cnc_drafting(
         raise error_response("CNC drafting not found", 404)
 
     cnc, fab = row
+    changes = audit.ChangeLog(db, current_user, fab_id=cnc.fab_id).watch(cnc).watch(fab)
 
     update_data = drafting_data.model_dump(exclude_unset=True)
     is_complete = update_data.get("is_completed", False)
@@ -598,6 +610,10 @@ async def update_cnc_drafting(
     cnc.updated_at = strip_timezone(app_now())
     cnc.updated_by = current_user.id
 
+    await changes.save_action(
+        "cnc_complete" if is_complete else "cnc_update",
+        f"CNC programming {'completed' if is_complete else 'changed'} for FAB {cnc.fab_id}",
+    )
     await db.commit()
     await db.refresh(cnc)
 
@@ -626,6 +642,7 @@ async def submit_cnc_draft(
         raise error_response("CNC drafting not found for this fab", 404)
 
     cnc, fab = row
+    changes = audit.ChangeLog(db, current_user, fab_id=cnc.fab_id).watch(cnc).watch(fab)
 
     if submit_data.total_sqft is not None:
         cnc.total_sqft_drafted = submit_data.total_sqft
@@ -651,6 +668,7 @@ async def submit_cnc_draft(
     cnc.updated_at = strip_timezone(app_now())
     cnc.updated_by = current_user.id
 
+    await changes.save_action("cnc_submit", f"CNC programming submitted for FAB {cnc.fab_id}")
     await db.commit()
     await db.refresh(cnc)
 
@@ -719,6 +737,7 @@ async def add_file_to_cnc_drafting(
     cnc.updated_at = strip_timezone(app_now())
     cnc.updated_by = current_user.id
 
+    await audit.record_files(db, current_user, audit.FILE_ADD, uploaded_ids, place="CNC Programming", fab_id=cnc.fab_id)
     await db.commit()
 
     return success_response(

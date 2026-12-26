@@ -7,6 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy import func, or_
 import sqlalchemy as sa
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -96,7 +97,12 @@ async def create_slabsmith(
         updated_by=None
     )
     
+    previous = await audit.latest_by_fab(db, SlabSmith, [slabsmith_data.fab_id])
     db.add(slabsmith)
+    changes = audit.ChangeLog(db, current_user, fab_id=slabsmith.fab_id).created(
+        slabsmith, fields=slabsmith_data.model_fields_set, replaces=previous.get(slabsmith.fab_id)
+    )
+    await changes.save_action("slabsmith_assign", f"SlabSmith assigned for FAB {slabsmith.fab_id}")
     await db.commit()
     await db.refresh(slabsmith)
     
@@ -142,6 +148,7 @@ async def update_slabsmith(
                 db, [slabsmith.fab_id], ["slabsmith"], new_assignee_id=update_data["drafter_id"]
             )
 
+    changes = audit.ChangeLog(db, current_user, fab_id=slabsmith.fab_id).watch(slabsmith)
     for field, value in update_data.items():
         setattr(slabsmith, field, value)
     
@@ -153,6 +160,7 @@ async def update_slabsmith(
         fab_result = await db.execute(select(Fab).where(Fab.id == slabsmith.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            changes.watch(fab)
             await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
             fab.current_stage = "cut_list"
             fab.next_stage = stage_after_cut_list(fab)
@@ -160,6 +168,11 @@ async def update_slabsmith(
             fab.updated_at = app_now()
             fab.updated_by = current_user.id
 
+    completed = update_data.get("is_completed") is True
+    await changes.save_action(
+        "slabsmith_complete" if completed else "slabsmith_update",
+        f"SlabSmith {'completed' if completed else 'changed'} for FAB {slabsmith.fab_id}",
+    )
     await db.commit()
     await db.refresh(slabsmith)
 
@@ -180,6 +193,7 @@ async def mark_slabsmith_completed(
     if not slabsmith:
         raise error_response("Slab smith not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=slabsmith.fab_id).watch(slabsmith)
     # Mark as completed
     slabsmith.status_id = 3  # Completed status
     slabsmith.end_date = app_now()
@@ -191,6 +205,7 @@ async def mark_slabsmith_completed(
     fab_result = await db.execute(select(Fab).where(Fab.id == slabsmith.fab_id))
     fab = fab_result.scalar_one_or_none()
     if fab:
+        changes.watch(fab)
         await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
         fab.current_stage = "sales_ct"
         fab.next_stage = "cut_list"  # Will be cut_list or revision based on review
@@ -198,6 +213,7 @@ async def mark_slabsmith_completed(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save_action("slabsmith_complete", f"SlabSmith completed for FAB {slabsmith.fab_id}")
     await db.commit()
     await notify_fab_event(slabsmith.fab_id, "slabsmith_completed", current_user.id)
     
@@ -232,6 +248,9 @@ async def add_file_to_slabsmith(
             file_obj.stage_name = stage_name
         file_obj.uploaded_by = current_user.id
     
+    if str(file_id) not in (slabsmith.file_ids or "").split(","):
+        await audit.record_files(db, current_user, audit.FILE_ADD, [file_id], place="SlabSmith", fab_id=slabsmith.fab_id)
+
     # Add file ID to comma-separated list
     if slabsmith.file_ids:
         file_ids_list = slabsmith.file_ids.split(',')
@@ -268,6 +287,7 @@ async def delete_file_from_slabsmith(
     if slabsmith.file_ids:
         file_ids_list = slabsmith.file_ids.split(',')
         if str(file_id) in file_ids_list:
+            await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="SlabSmith", fab_id=slabsmith.fab_id)
             file_ids_list.remove(str(file_id))
             slabsmith.file_ids = ','.join(file_ids_list) if file_ids_list else None
     
@@ -347,6 +367,10 @@ async def create_sales_ct(
         )
         
         db.add(sales_ct)
+        # The other columns are placeholders the model needs, not something the person entered.
+        await audit.ChangeLog(db, current_user, fab_id=sales_ct.fab_id).created(
+            sales_ct, fields=("is_revision_needed", "revision_reason", "revision_type")
+        ).save_action("sct_create", f"SCT review started for FAB {sales_ct.fab_id}")
         await db.commit()
         await db.refresh(sales_ct)
         
@@ -381,6 +405,7 @@ async def set_review_needed_no(
     if not sales_ct:
         raise error_response("Sales CT not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=sales_ct.fab_id).watch(sales_ct)
     sales_ct.is_revision_needed = False
     if status_id:
         sales_ct.status_id = status_id
@@ -392,6 +417,7 @@ async def set_review_needed_no(
     fab_result = await db.execute(select(Fab).where(Fab.id == sales_ct.fab_id))
     fab = fab_result.scalar_one_or_none()
     if fab:
+        changes.watch(fab)
         await assert_no_running_timers_for_stage_move(db, fab, "cut_list")
         fab.current_stage = "cut_list"
         fab.next_stage = stage_after_cut_list(fab)
@@ -399,6 +425,7 @@ async def set_review_needed_no(
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save_action("sct_review_complete", f"SCT review completed for FAB {sales_ct.fab_id}: no revision needed")
     await db.commit()
     
     return success_response(None, "Review set to No successfully")
@@ -420,6 +447,7 @@ async def set_review_needed_yes(
     if not sales_ct:
         raise error_response("Sales CT not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=sales_ct.fab_id).watch(sales_ct)
     sales_ct.is_revision_needed = True
     sales_ct.is_revision_completed = False
     sales_ct.revision_reason = revision_reason
@@ -440,6 +468,7 @@ async def set_review_needed_yes(
     sales_ct.updated_at = app_now()
     sales_ct.updated_by = current_user.id
     
+    await changes.save_action("sct_revision_request", f"SCT asked for a revision of FAB {sales_ct.fab_id}")
     await db.commit()
     
     return success_response(None, "Review set to Yes with revision reason added")
@@ -464,6 +493,7 @@ async def update_revision_type(
     if not sales_ct:
         raise error_response("Sales CT not found", 404)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=sales_ct.fab_id).watch(sales_ct)
     # Update revision_type if provided
     if revision_data.revision_type:
         sales_ct.revision_type = revision_data.revision_type
@@ -476,6 +506,7 @@ async def update_revision_type(
         fab_result = await db.execute(select(Fab).where(Fab.id == sales_ct.fab_id))
         fab = fab_result.scalar_one_or_none()
         if fab:
+            changes.watch(fab)
             await assert_no_running_timers_for_stage_move(db, fab, "revision")
             fab.current_stage = "revision"
             fab.next_stage = "sales_check"  # Revision loops back to sales check
@@ -485,6 +516,10 @@ async def update_revision_type(
     sales_ct.updated_at = app_now()
     sales_ct.updated_by = current_user.id
     
+    await changes.save_action(
+        "sct_revision_update", f"SCT revision changed for FAB {sales_ct.fab_id}",
+        extra={"draft_note": revision_data.draft_note} if revision_data.draft_note else None,
+    )
     await db.commit()
 
     if revision_data.is_revision_completed:
