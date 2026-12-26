@@ -304,7 +304,11 @@ async def get_cut_list_details(
     
     fab, job, account, sales_person, stone_type, stone_color, stone_thickness, edge = row
 
+    changes = audit.ChangeLog(db, None).watch(
+        fab, audit.FAB_STAGE_CHANGE, f"FAB {fab.id} moved to Shop automatically: its cut list is complete"
+    )
     if await _transition_to_shop_if_cutlist_complete(db, fab, current_user.id):
+        await changes.save()
         await db.commit()
         await db.refresh(fab)
     

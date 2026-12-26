@@ -654,6 +654,7 @@ async def _transition_completed_cutlist_fabs_to_shop(
             if fab_id not in latest_cnc_by_fab:
                 latest_cnc_by_fab[fab_id] = (bool(is_completed), updated_at, created_at)
 
+    changes = audit.ChangeLog(db, None)  # opening the list does this, nobody chose it
     updated = False
     for fab in fabs_to_update:
         if fab.current_stage != "cut_list":
@@ -672,6 +673,9 @@ async def _transition_completed_cutlist_fabs_to_shop(
             if not cnc_completed:
                 continue
 
+        changes.watch(
+            fab, audit.FAB_STAGE_CHANGE, f"FAB {fab.id} moved to Shop automatically: its cut plans are finished"
+        )
         fab.current_stage = "shop"
         fab.next_stage = None
         fab.updated_at = app_now()
@@ -679,6 +683,7 @@ async def _transition_completed_cutlist_fabs_to_shop(
         updated = True
 
     if updated:
+        await changes.save()
         await db.commit()
 
 def _stage_filter_condition(stage_name: str, plan_view: Optional[str] = None):
