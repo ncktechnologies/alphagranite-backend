@@ -554,3 +554,63 @@ def test_shop_planning_sort_keys_compile():
     assert "ORDER BY shop_cut_plans.sequence ASC NULLS LAST, shop_cut_plans.scheduled_start_date ASC NULLS LAST, shop_cut_plans.id ASC" in cut_date
     assert "coalesce(fabs.saw_cut_lnft, %(coalesce_1)s) + coalesce(fabs.wj_linft, %(coalesce_2)s) DESC NULLS LAST" in _paged("total_cut_lnft", "desc")
     assert "coalesce(fabs.no_of_pieces" in _paged("pieces", "asc")
+
+
+# ---------- Widgets with their own endpoint ----------
+
+def _widget_options(**overrides):
+    values = {"sort_by": None, "sort_dir": None, "export_format": None, "scope": None, "columns": None, "headers": None}
+    values.update(overrides)
+    return fabs._fab_widget_options("cnc", latest_templating=_latest_templating(), **values)
+
+
+def _latest_templating():
+    return select(Templating).where(Templating.fab_id == Fab.id).order_by(Templating.id.desc()).limit(1).lateral("latest_templating")
+
+
+def _widget_sql(options, limit=25):
+    own_order = lambda query, skip, page_limit: query.offset(skip).limit(page_limit).order_by(Fab.updated_at.asc())  # noqa: E731
+    query = fabs._page_fab_widget(select(Fab.id), options, 50, limit, own_order)
+    return str(query.compile(dialect=postgresql.dialect()))
+
+
+def test_cnc_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "cnc_linft": 12.5, "cnc_session": {"status": "drafting", "user_name": "Cora Cnc"},
+           "cnc_data": {"drafter_name": "Cora Cnc"},
+           "fab_notes": [{"stage": "cnc", "note": "Check the sink cut-out", "created_by_name": "Cora Cnc"}]}
+    cells, skipped = _cells("cnc", "on_hold,fab_type,fab_id,job_no,cnc_operator,timer_status,cnc_ln_ft", row)
+    assert skipped == []
+    assert cells == ["Active", "STANDARD", "15961", "21076-A", "Cora Cnc", "Running (Cora Cnc)", "12.5"]
+    assert "Check the sink cut-out" in _cells("cnc", "cnc_notes", row)[0][0]
+    blank, _ = _cells("cnc", "cnc_operator,timer_status,cnc_ln_ft", {"id": 1, "cnc_linft": 0, "cnc_data": None})
+    assert blank == ["-", "Not Started", "-"]
+    assert _cells("cnc", "cnc_ln_ft", {"cnc_linft": 30.0})[0] == ["30"]
+    assert [export.FAB_EXPORT_LISTS["cnc"].columns[c].label for c in ("cnc_operator", "timer_status", "cnc_ln_ft")] == [
+        "CNC Programmer", "CNC Status", "CNC LIN FT",
+    ]
+
+
+def test_a_widget_sort_orders_the_whole_list_and_no_sort_keeps_the_widgets_own_order():
+    sorted_sql = _widget_sql(_widget_options(sort_by="cnc_linft", sort_dir="desc"))
+    assert "ORDER BY coalesce(fabs.cnc_linft, %(coalesce_1)s) DESC NULLS LAST, fabs.id" in sorted_sql
+    assert "fabs.updated_at" not in sorted_sql
+    assert "CASE WHEN (fabs.status_id = %(status_id_1)s)" in _widget_sql(_widget_options(sort_by="on_hold_first"))
+    own = _widget_sql(_widget_options())
+    assert "ORDER BY fabs.updated_at ASC, fabs.id ASC" in own  # FAB id only breaks ties
+    assert "LIMIT %(param_1)s" in own
+    assert "LIMIT ALL" in _widget_sql(_widget_options(), limit=None)  # the export: every row
+
+
+def test_widget_options_refuse_what_the_list_cannot_do():
+    from fastapi import HTTPException
+
+    for bad in ({"sort_by": "nonsense"}, {"sort_by": "fab_id", "sort_dir": "sideways"}, {"export_format": "xlsx"},
+                {"export_format": "csv", "scope": "everything"}):
+        with pytest.raises(HTTPException) as refused:
+            _widget_options(**bad)
+        assert refused.value.status_code == 400
+    plain = _widget_options()
+    assert plain.export is None and plain.order_by is None
+    chosen = _widget_options(export_format="csv", scope="all", columns="fab_id,not_a_column,cnc_ln_ft")
+    assert chosen.export == "all" and chosen.filename == "cnc-programming"
+    assert chosen.skipped_columns == ["not_a_column"]
