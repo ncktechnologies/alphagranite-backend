@@ -510,6 +510,21 @@ FAB_EXPORT_LISTS["cnc"] = FabExportList(
 )
 
 
+# SlabSmith (GET /stages/slabsmith/pending; web: pages/jobs/roles/slab-smith/SlabSmithPage.tsx)
+FAB_EXPORT_LISTS["slabsmith"] = FabExportList(
+    "slabsmith",
+    ("on_hold", "fab_type", "fab_id", "job_no", "fab_info", "slabsmith_operator", "total_sq_ft", "timer_status",
+     "slabsmith_notes"),
+    {
+        "total_sq_ft": _TOTAL_SQ_FT_OR_DASH,
+        "slabsmith_operator": ExportColumn(
+            "SlabSmith Drafter", lambda row: _nested(row, "slabsmith_data", "drafter_name") or "-"
+        ),
+        "timer_status": ExportColumn("SlabSmith Status", timer_status("slabsmith_session")),
+    },
+)
+
+
 def _est_shop_date(row: FabRow) -> str:
     """Install to Schedule's Est Shop Date: the shop's date, else the date the plans end."""
     return _date_field("shop_est_completion_date", "estimated_completion_date")(row) or "-"

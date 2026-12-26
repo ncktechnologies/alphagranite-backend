@@ -22,9 +22,10 @@ from src.app.database.business_job import BusinessJob
 from src.app.database.fab import Fab
 from src.app.database.status import Status
 from src.app.database.user import User
-from src.app.interface.generated_schemas import CNCDrafting, CNCDraftingSession, InstallScheduling
+from src.app.database.slab_smith import SlabSmith
+from src.app.interface.generated_schemas import CNCDrafting, CNCDraftingSession, InstallScheduling, SlabSmithSession
 from src.app.middleware.jwt_auth import get_current_user
-from src.app.routers import fabs
+from src.app.routers import fabs, slabsmith_sales_ct
 from tests.test_fab_list_export_postgres import DATABASE_URL, _create_tables
 
 pytestmark = [
@@ -50,6 +51,24 @@ def _cnc_completed(fab_id: int) -> bool:
 
 def in_cnc_widget(fab_id: int) -> bool:
     return bool(_cnc_linft(fab_id)) and fab_id % 17 != 0 and not _cnc_completed(fab_id)
+
+
+def _stage(fab_id: int) -> str:
+    if fab_id % 17 == 0:
+        return "install_completion"
+    if fab_id % 7 == 3:
+        return "sales_ct" if fab_id % 2 else "revision"
+    return "cut_list"
+
+
+def _draft_completed(fab_id: int):
+    return None if fab_id % 8 == 3 else NOW - timedelta(days=fab_id % 6)
+
+
+def in_slabsmith(fab_id: int) -> bool:
+    """In SCT or revision, SlabSmith asked for (by AG or the customer) and not done yet."""
+    needed = fab_id % 2 == 0 or fab_id % 3 == 0
+    return _stage(fab_id) in ("sales_ct", "revision") and needed and fab_id % 10 != 3
 
 
 def _fab_type(fab_id: int) -> str:
@@ -80,7 +99,7 @@ async def api():
         await conn.execute(text("SET session_replication_role = replica"))  # seed without every lookup table
         await conn.execute(text(
             "TRUNCATE fabs, business_jobs, accounts, users, status, install_schedulings, cnc_draftings, "
-            "cnc_drafting_sessions, shop_cut_plans CASCADE"
+            "cnc_drafting_sessions, shop_cut_plans, slab_smiths, slab_smith_sessions CASCADE"
         ))
         for value_id, name, slug in [(ACTIVE, "Active", "active"), (ON_HOLD, "On Hold", "on-hold")]:
             await conn.execute(Status.__table__.insert(), {"value_id": value_id, "name": name, "slug": slug})
@@ -103,7 +122,10 @@ async def api():
                 "cnc_linft": _cnc_linft(fab_id), "shop_est_completion_date": _shop_est_date(fab_id),
                 "revenue": _revenue(fab_id),
                 "status_id": ON_HOLD if fab_id % 50 == 1 else ACTIVE,
-                "current_stage": "install_completion" if fab_id % 17 == 0 else "cut_list", "created_by": ANNA,
+                "current_stage": _stage(fab_id), "created_by": ANNA,
+                "slab_smith_ag_needed": fab_id % 2 == 0, "slab_smith_cust_needed": fab_id % 3 == 0,
+                "slabsmith_completed_date": NOW if fab_id % 10 == 3 else None,
+                "draft_completed_date": _draft_completed(fab_id),
                 # Many FABs share a timestamp, so the widget's own order has ties.
                 "created_at": NOW + timedelta(hours=fab_id % 7), "updated_at": NOW + timedelta(hours=fab_id % 5),
                 "final_programming_completed_date": NOW - timedelta(days=fab_id % 9),
@@ -123,6 +145,16 @@ async def api():
              "is_completed": False, "status_id": ACTIVE, "created_at": NOW}
             for fab_id in FAB_IDS if fab_id % 9 in (0, 1)
         ])
+        await conn.execute(SlabSmith.__table__.insert(), [
+            {"fab_id": fab_id, "slab_smith_type": "ag", "drafter_id": BEN if fab_id % 4 == 0 else ANNA,
+             "status_id": ACTIVE, "start_date": NOW, "is_completed": False, "created_at": NOW}
+            for fab_id in FAB_IDS if fab_id % 2 == 0
+        ])
+        await conn.execute(SlabSmithSession.__table__.insert(), [
+            {"fab_id": fab_id, "user_id": BEN, "status": "active" if fab_id % 12 else "paused",
+             "session_start_time": NOW, "total_pause_duration": 0, "total_time_spent": 0, "created_at": NOW}
+            for fab_id in FAB_IDS if fab_id % 6 == 0
+        ])
         await conn.execute(CNCDraftingSession.__table__.insert(), [
             {"fab_id": fab_id, "drafter_id": ANNA, "status": "drafting" if fab_id % 16 else "paused",
              "session_start_time": NOW, "total_pause_duration": 0, "total_time_spent": 0, "work_percentage_done": 0,
@@ -138,6 +170,7 @@ async def api():
 
     app = FastAPI()
     app.include_router(fabs.router, prefix="/api/v1")
+    app.include_router(slabsmith_sales_ct.router, prefix="/api/v1")
     app.dependency_overrides[get_db] = test_db
     app.dependency_overrides[get_current_user] = lambda: type("U", (), {"id": ANNA})()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -366,3 +399,83 @@ async def test_install_to_schedule_page_export_and_refusals(api):
     body = (await api.get(ITS, params={"limit": 5})).json()
     assert {"total", "page", "per_page", "data", "grouped_by_estimated_completion"} <= set(body["data"])
     assert len(body["data"]["data"]) == 5 and body["data"]["data"][0]["install_details"] is not None
+
+
+# ---- SlabSmith ----
+
+SLABSMITH = "/api/v1/stages/slabsmith/pending"
+SLABSMITH_HEADINGS = ["ON HOLD", "FAB TYPE", "FAB ID", "JOB NO", "FAB INFO", "SlabSmith Drafter", "TOTAL SQ FT",
+                      "SlabSmith Status", "SlabSmith Notes"]
+SLABSMITH_ID = SLABSMITH_HEADINGS.index("FAB ID")
+
+
+@pytest.mark.parametrize("filters", [
+    {},
+    {"fab_type": "resurface"},
+    {"slabsmith_operator_id": BEN},
+    {"slabsmith_operator_id": 0},
+    {"search": "21011", "type": "job_number"},
+    {"draft_completed_start": "2026-01-01", "draft_completed_end": "2026-01-03"},
+])
+async def test_slabsmith_export_has_every_fab_of_the_filtered_list(api, filters):
+    listed, total = await _pages(api, SLABSMITH, page_size=25, **filters)
+    rows = await _export(api, SLABSMITH, **filters)
+    assert rows[0] == SLABSMITH_HEADINGS
+    assert [row[SLABSMITH_ID] for row in rows[1:]] == [str(fab["id"]) for fab in listed]
+    assert len(listed) == total > 0
+    assert len({fab["id"] for fab in listed}) == total
+
+
+async def test_slabsmith_list_is_the_fabs_waiting_for_slabsmith(api):
+    listed, total = await _pages(api, SLABSMITH, page_size=25)
+    expected = {fab_id for fab_id in FAB_IDS if in_slabsmith(fab_id)}
+    assert {fab["id"] for fab in listed} == expected
+    assert total == len(expected) > 75  # several pages
+    response = await api.get(SLABSMITH, params={"format": "csv", "scope": "all"})
+    assert 'filename="slabsmith.csv"' in response.headers["content-disposition"]
+
+
+@pytest.mark.parametrize("sort", [
+    {"sort_by": "total_sq_ft", "sort_dir": "desc"},
+    {"sort_by": "fab_type", "sort_dir": "desc"},
+    {"sort_by": "job_no", "sort_dir": "asc"},
+    {"sort_by": "fab_id", "sort_dir": "asc"},
+    {"sort_by": "on_hold_last"},
+])
+async def test_slabsmith_sort_covers_the_whole_list_and_the_export_follows_it(api, sort):
+    listed, total = await _pages(api, SLABSMITH, page_size=25, **sort)
+    assert len({fab["id"] for fab in listed}) == total == len(listed)
+    exported = [row[SLABSMITH_ID] for row in (await _export(api, SLABSMITH, **sort))[1:]]
+    assert exported == [str(fab["id"]) for fab in listed]
+    if sort.get("sort_by") == "total_sq_ft":
+        values = [fab["total_sqft"] for fab in listed]
+        assert values == sorted(values, reverse=True) and values[0] > values[-1]
+
+
+async def test_slabsmith_without_a_sort_keeps_the_oldest_draft_first(api):
+    listed, _ = await _pages(api, SLABSMITH, page_size=25)
+    far = NOW + timedelta(days=9999)
+    keys = [(_draft_completed(fab["id"]) or far, fab["id"]) for fab in listed]
+    assert keys == sorted(keys)  # as before, with FAB id breaking ties; FABs with no draft date last
+    assert keys[-1][0] == far
+
+
+async def test_slabsmith_export_cells_read_as_the_table_shows_them(api):
+    rows = {row[SLABSMITH_ID]: dict(zip(SLABSMITH_HEADINGS, row)) for row in (await _export(api, SLABSMITH))[1:]}
+    # FAB 24: assigned to Ben, his timer is paused. FAB 45: nobody assigned, no timer.
+    assert rows["24"]["SlabSmith Drafter"] == "Ben Cad" and rows["24"]["SlabSmith Status"] == "Paused (Ben Cad)"
+    assert rows["66"]["SlabSmith Drafter"] == "Anna Cad" and rows["66"]["SlabSmith Status"] == "Running (Ben Cad)"
+    assert rows["45"]["SlabSmith Drafter"] == "-" and rows["45"]["SlabSmith Status"] == "Not Started"
+    assert rows["45"]["TOTAL SQ FT"] == str((45 * 37) % 211) and rows["45"]["SlabSmith Notes"] == "No notes"
+
+
+async def test_slabsmith_page_export_and_refusals(api):
+    params = {"skip": 25, "limit": 25, "sort_by": "fab_id", "sort_dir": "desc"}
+    page = (await api.get(SLABSMITH, params=params)).json()["data"]["data"]
+    response = await api.get(SLABSMITH, params={**params, "format": "csv", "columns": "fab_id,slabsmith_operator"})
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0] == ["FAB ID", "SlabSmith Drafter"]
+    assert [row[0] for row in rows[1:]] == [str(fab["id"]) for fab in page]
+    assert (await api.get(SLABSMITH, params={"sort_by": "nonsense"})).status_code == 400
+    body = (await api.get(SLABSMITH, params={"limit": 5})).json()
+    assert {"total", "page", "per_page", "data"} <= set(body["data"]) and len(body["data"]["data"]) == 5

@@ -37,9 +37,14 @@ from src.app.utils.timer_guards import assert_no_running_timer_for_reassignment
 from src.app.database.templating import Templating
 from src.app.service.job_crud import job_number_search_condition
 from src.app.routers.fabs import (
+    _WIDGET_SORT_BY_HELP,
     _build_fab_list_query,
     _convert_fab_row_to_dict,
-    _batch_load_fab_related_data
+    _batch_load_fab_related_data,
+    _export_all_fab_widget,
+    _fab_widget_options,
+    _fab_widget_page_export,
+    _page_fab_widget,
 )
 
 router = APIRouter()
@@ -559,6 +564,13 @@ async def get_all_sales_ct(
         "Sales CT entries fetched successfully"
     )
 
+async def _hydrate_slabsmith_rows(db: AsyncSession, rows) -> list:
+    """SlabSmith list rows as the dictionaries the list returns."""
+    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    await _batch_load_fab_related_data(db, fabs)
+    return fabs
+
+
 @router.get("/stages/slabsmith/pending", response_model=SuccessResponse[dict])
 async def get_pending_slabsmith_fab_ids(
     search: Optional[str] = None,
@@ -580,6 +592,12 @@ async def get_pending_slabsmith_fab_ids(
     slabsmith_operator_id: Optional[int] = Query(None, ge=0, description="SlabSmith widget: latest SlabSmith assignee; 0 = unassigned"),
     skip: int = 0,
     limit: int = 100,
+    sort_by: Optional[str] = Query(None, description=_WIDGET_SORT_BY_HELP),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -677,6 +695,9 @@ async def get_pending_slabsmith_fab_ids(
         .lateral("latest_templating")
     )
 
+    # Check the sort and export options before touching the list.
+    options = _fab_widget_options("slabsmith", sort_by, sort_dir, export_format, scope, columns, headers, latest_templating)
+
     base_query = _build_fab_list_query(
         job_id=None,
         fab_type=fab_type,
@@ -746,16 +767,27 @@ async def get_pending_slabsmith_fab_ids(
             )
         )
 
+    # Without a sort: the FAB whose draft was finished first comes first.
+    def oldest_draft_first(ordered_query, page_skip, page_limit):
+        return ordered_query.order_by(sa.asc(Fab.draft_completed_date).nulls_last()).offset(page_skip).limit(page_limit)
+
+    if options.export == "all":
+        return await _export_all_fab_widget(
+            db, base_query, options, oldest_draft_first, latest_templating, _hydrate_slabsmith_rows
+        )
+
     total_result = await db.execute(count_query)
     total = total_result.scalar() or 0
 
-    query = base_query.order_by(sa.asc(Fab.draft_completed_date).nulls_last()).offset(skip).limit(limit)
+    query = _page_fab_widget(base_query, options, skip, limit, oldest_draft_first)
 
     result = await db.execute(query)
     rows = result.all()
 
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
-    await _batch_load_fab_related_data(db, fabs)
+    fabs = await _hydrate_slabsmith_rows(db, rows)
+
+    if options.export == "page":
+        return _fab_widget_page_export(options, fabs)
 
     page = (skip // limit) + 1 if limit > 0 else 1
     return success_response(

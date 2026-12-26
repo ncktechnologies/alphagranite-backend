@@ -632,3 +632,18 @@ def test_install_to_schedule_columns_read_as_the_widget_shows_them():
     assert [labels[c].label for c in ("shop_est_completion_date", "percent_complete", "install_scheduling_notes")] == [
         "Est Shop Date", "% COMPLETE", "Install Notes",
     ]
+
+
+def test_slabsmith_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "slabsmith_session": {"status": "active", "user_name": "Sam Slab"},
+           "slabsmith_data": {"drafter_name": "Sam Slab"},
+           "fab_notes": [{"stage": "slab_smith_request", "note": "Match the veining"}]}
+    cells, skipped = _cells("slabsmith", "on_hold,fab_type,fab_id,job_no,slabsmith_operator,total_sq_ft,timer_status,slabsmith_notes", row)
+    assert skipped == []
+    assert cells == ["Active", "STANDARD", "15961", "21076-A", "Sam Slab", "42", "Running (Sam Slab)", "Match the veining"]
+    blank, _ = _cells("slabsmith", "slabsmith_operator,total_sq_ft,timer_status", {"id": 1, "slabsmith_data": None})
+    assert blank == ["-", "-", "Not Started"]
+    labels = export.FAB_EXPORT_LISTS["slabsmith"].columns
+    assert [labels[c].label for c in ("slabsmith_operator", "timer_status", "slabsmith_notes")] == [
+        "SlabSmith Drafter", "SlabSmith Status", "SlabSmith Notes",
+    ]
