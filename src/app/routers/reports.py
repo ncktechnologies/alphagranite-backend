@@ -4301,8 +4301,8 @@ async def get_owner_install_performance_report(
         "last_completion_at": None,
     })
 
-    for installer_id, _fab_id, sqft_str, completed_at in completion_rows:
-        stats = by_installer[installer_id]
+    for person_id, _fab_id, sqft_str, completed_at in completion_rows:
+        stats = by_installer[person_id]
         stats["completed_installs"] += 1
         stats["sqft_installed"] += _to_float(sqft_str)
 
@@ -4328,8 +4328,8 @@ async def get_owner_install_performance_report(
 
     timer_rows = (await db.execute(timer_query)).all()
 
-    for installer_id, work_seconds, pause_seconds in timer_rows:
-        stats = by_installer[installer_id]
+    for person_id, work_seconds, pause_seconds in timer_rows:
+        stats = by_installer[person_id]
         stats["work_hours"] = round(_to_float(work_seconds) / 3600, 2)
         stats["pause_hours"] = round(_to_float(pause_seconds) / 3600, 2)
 
@@ -4364,23 +4364,23 @@ async def get_owner_install_performance_report(
             )
         ).all()
 
-        for installer_id, hourly_rate, _effective_from in rate_rows:
-            if installer_id not in rates_map:
-                rates_map[installer_id] = _to_float(hourly_rate)
+        for person_id, hourly_rate, _effective_from in rate_rows:
+            if person_id not in rates_map:
+                rates_map[person_id] = _to_float(hourly_rate)
 
     installer_rows = []
-    for installer_id, stats in by_installer.items():
+    for person_id, stats in by_installer.items():
         work_hours = _to_float(stats.get("work_hours", 0.0))
         sqft_installed = _to_float(stats.get("sqft_installed", 0.0))
         sqft_per_hour = round((sqft_installed / work_hours), 2) if work_hours else 0.0
-        hourly_rate = _to_float(rates_map.get(installer_id, 0.0))
+        hourly_rate = _to_float(rates_map.get(person_id, 0.0))
         labor_cost = round(work_hours * hourly_rate, 2)
         cost_per_sqft = round((labor_cost / sqft_installed), 2) if sqft_installed else 0.0
 
         installer_rows.append(
             {
-                "installer_id": installer_id,
-                "installer_name": users_map.get(installer_id, f"User {installer_id}" if installer_id else "Unknown"),
+                "installer_id": person_id,
+                "installer_name": users_map.get(person_id, f"User {person_id}" if person_id else "Unknown"),
                 "completed_installs": stats["completed_installs"],
                 "sqft_installed": round(sqft_installed, 2),
                 "work_hours": round(work_hours, 2),
