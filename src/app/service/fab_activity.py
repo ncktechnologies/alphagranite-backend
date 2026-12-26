@@ -223,9 +223,10 @@ def _legacy_hold_events(requests: Iterable[AuditTrail], first_recorded: Optional
 def _milestone_events(fab: Fab, entries: Iterable[AuditTrail]) -> list[dict[str, Any]]:
     # A date set by a recorded change is already on the timeline, with who did it.
     recorded = {
-        (column, entry.new_values.get(column))
+        (column, entry.new_values.get(key))
         for entry in entries if isinstance(entry.new_values, dict)
         for column, _ in _FAB_MILESTONES
+        for key in (column, f"fab_{column}")
     }
     events, seen = [], set()
     for column, label in _FAB_MILESTONES:

@@ -654,7 +654,8 @@ async def _transition_completed_cutlist_fabs_to_shop(
             if fab_id not in latest_cnc_by_fab:
                 latest_cnc_by_fab[fab_id] = (bool(is_completed), updated_at, created_at)
 
-    changes = audit.ChangeLog(db, None)  # opening the list does this, nobody chose it
+    # Opening the list does this; the entry is on whoever opened it and says it was automatic.
+    changes = audit.ChangeLog(db, updated_by)
     updated = False
     for fab in fabs_to_update:
         if fab.current_stage != "cut_list":

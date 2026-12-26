@@ -177,7 +177,7 @@ def apply_sort(query, sort_by: Optional[str], sort_dir: Optional[str]):
 
 
 # Which row and which FAB: an added or deleted record lists them, but the entry already says so.
-_ROW_FIELDS = {"id", "fab_id"}
+_ROW_FIELDS = {"id", "fab_id", "table_id"}
 # Ids saved next to the name they stand for, or shown as the entry's linked job.
 _HIDDEN_CONTEXT = {"redo_department", "redo_requested_by", "job_id"}
 
@@ -200,6 +200,8 @@ def changes_of(entry: AuditTrail, names: Optional[audit_names.Names] = None) -> 
                 text = names.text(field, change[side], entry.activity_table_name)
                 if text is not None:
                     change[f"{side}_text"] = text
+            if change.get("old_text") is not None and change.get("old_text") == change.get("new_text"):
+                continue  # two codes for what staff know as the same thing
         changes.append(change)
     return changes
 

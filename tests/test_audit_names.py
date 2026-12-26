@@ -1,13 +1,14 @@
 """SOW M4: audit entries read with names instead of ids, on the Audit Log and the FAB's Activity tab."""
 import pytest
 
+from src.app.database.audit_trail import AuditTrail
 from src.app.database.fab import Fab
 from src.app.interface.business_schemas import (
     CNCDraftingCreate, DraftingSessionAction, DraftingUpdate, FabNotesCreate, FabNotesUpdate,
     SlabSmithCreate,
 )
 from src.app.routers import cnc, drafting, fab_notes, slabsmith_sales_ct
-from src.app.service import audit_log, audit_names, fab_activity
+from src.app.service import audit, audit_log, audit_names, fab_activity
 from tests.test_audit_coverage import ADMIN, CAD_USER, FAB, T0, _entries
 from tests.test_audit_coverage_work import DAY, _drafting, db, user  # noqa: F401 (fixtures)
 
@@ -35,6 +36,7 @@ NAMES = audit_names.Names({
     ("status_id", 1, "business_jobs", "Active"),
     ("current_stage", "wj_programmings", "wj_programmings", "WJ Programming"),
     ("status", "on_hold", "drafting_sessions", "Paused"),
+    ("table_name", "templatings", "job_technician_workflows", "Templating"),
     ("total_work_seconds", 4800, "installer_job_timer", "1 h 20 min"),
     ("total_time_spent", 0, "drafting_sessions", "0 min"),
     ("wj_time_minutes", 90, "fabs", "1 h 30 min"),
@@ -77,6 +79,21 @@ async def test_completing_drafting_is_one_stage_event_on_the_activity_tab(db, us
 
     hidden = [event for event in await _timeline(db, show_values=False) if event["type"] == "stage"]
     assert "changes" not in hidden[0]["details"]
+
+
+async def test_two_codes_for_the_same_stage_are_not_listed_as_a_change():
+    entry = AuditTrail(
+        activity_table_name="fabs", changed_fields=["current_stage", "notes"],
+        old_values={"current_stage": "sales_check", "notes": None}, new_values={"current_stage": "sales_ct", "notes": "a"},
+    )
+    assert [change["field"] for change in audit_log.changes_of(entry, NAMES)] == ["notes"]
+
+
+async def test_a_completion_date_saved_with_another_record_is_not_a_second_event():
+    fab = Fab(id=FAB, slabsmith_completed_date=T0)
+    by_slabsmith = AuditTrail(new_values={"fab_slabsmith_completed_date": audit.json_safe(T0)})
+    assert len(fab_activity._milestone_events(fab, [])) == 1
+    assert fab_activity._milestone_events(fab, [by_slabsmith]) == []
 
 
 async def test_timers_and_new_notes_are_not_shown_twice_and_files_have_their_own_type(db, user):

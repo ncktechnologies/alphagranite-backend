@@ -328,6 +328,12 @@ FAB_UPDATE = "fab_update"
 
 _STAGE_LABELS = {
     "templating": "Templating",
+    "templatings": "Templating",
+    "draftings": "Drafting",
+    "slab_smiths": "SlabSmith",
+    "final_programmings": "Final Programming",
+    "cnc_draftings": "CNC Programming",
+    "resurface_schedulings": "Resurfacing",
     "pre_draft_review": "Pre-Draft Review",
     "drafting": "Drafting",
     "sales_ct": "SCT",

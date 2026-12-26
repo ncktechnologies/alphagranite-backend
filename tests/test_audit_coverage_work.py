@@ -686,7 +686,7 @@ async def test_dashboard_edit_writes_one_entry_per_fab(db, user):
 
 # ── Moves nobody chose ───────────────────────────────────────────────────────
 
-async def test_the_automatic_move_to_shop_is_recorded_as_the_system(db):
+async def test_the_automatic_move_to_shop_says_it_was_automatic(db, user):
     fab = await db.get(Fab, FAB)
     fab.current_stage, fab.cutlist_complete = "cut_list", True
     from src.app.interface.generated_schemas import PlanningSection
@@ -696,7 +696,7 @@ async def test_the_automatic_move_to_shop_is_recorded_as_the_system(db):
         await _add(db, ShopCutPlan, fab_id=FAB, user_id=SHOP_USER, workstation_id=1, planning_section_id=section.id,
                    estimated_hours=1, work_percentage=100, created_by=1)
     await fabs._transition_completed_cutlist_fabs_to_shop(db, SHOP_USER)
-    entry = await _only(db, "fab_stage_change", "fabs", who=(0, None, None))
+    entry = await _only(db, "fab_stage_change", "fabs")
     assert _change(entry, "current_stage") == ("cut_list", "shop")
     assert "automatically" in entry.activity_message
 
@@ -704,15 +704,16 @@ async def test_the_automatic_move_to_shop_is_recorded_as_the_system(db):
     assert await _entries(db) == []
 
 
-async def test_opening_the_cut_list_of_a_finished_fab_records_the_move_as_the_system(db, user):
+async def test_opening_the_cut_list_of_a_finished_fab_records_the_automatic_move(db, user):
     fab = await db.get(Fab, FAB)
     fab.current_stage, fab.cutlist_complete = "cut_list", True
     (await db.get(BusinessJob, JOB)).account_id = 1
     for model in (Account, StoneType, StoneColor, StoneThickness, Edge):
         await _add(db, model, id=1)
     await cut_list.get_cut_list_details(FAB, db, user)
-    entry = await _only(db, "fab_stage_change", "fabs", who=(0, None, None))
+    entry = await _only(db, "fab_stage_change", "fabs")
     assert _change(entry, "current_stage") == ("cut_list", "shop")
+    assert "automatically" in entry.activity_message
 
     await cut_list.get_cut_list_details(FAB, db, user)
     assert await _entries(db) == []  # just reading
