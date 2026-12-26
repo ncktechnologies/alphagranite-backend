@@ -43,6 +43,7 @@ from src.app.database.user_role import UserRole
 from src.app.database.work_station import WorkStation
 from src.app.interface.generated_schemas import InstallScheduling, PlanningSection
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.middleware.request_logger import RequestLoggerMiddleware
 from src.app.routers.auth import get_current_user as auth_current_user
 
 pytestmark = pytest.mark.asyncio
@@ -190,6 +191,8 @@ async def api(monkeypatch):
             await connection.execute(text("SET session_replication_role = origin"))
     sessions = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
     app = FastAPI()
+    # The real app logs request bodies this way, and that changes what a POST's response may do.
+    app.add_middleware(RequestLoggerMiddleware)
     app.include_router(router, prefix="/api/v1")
 
     async def test_db():
@@ -441,6 +444,12 @@ async def test_a_saved_report_reopens_as_it_was_built(api):
     data = await api.data("POST", "/run", json={"report_id": saved["id"]})
     assert [column["key"] for column in data["columns"]] == ["account", "fab_id"]
     assert [row["fab_id"] for row in data["rows"]] == list(range(1, 8))
+
+
+async def test_coded_filter_values_come_with_the_text_people_know(api):
+    definition = {"dataset": "fabs", "columns": ["fab_id"], "filters": [where("current_stage", "in", ["sales_ct"])]}
+    saved = await api.as_user(WRITER).data("POST", "/reports", 201, json={"name": "SCT", "definition": definition})
+    assert saved["value_labels"] == {"current_stage": {"sales_ct": "SCT"}}
 
 
 async def test_a_user_can_keep_only_so_many_reports(api, monkeypatch):

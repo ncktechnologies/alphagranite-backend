@@ -5,7 +5,7 @@ Write also builds, saves, shares and deletes the user's own reports.
 """
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -100,6 +100,17 @@ def _stored_definition(report: SavedReport) -> ReportDefinition:
         raise error_response("This report can't be read any more. Build it again.", 422)
 
 
+def _value_labels(definition: dict) -> dict[str, dict[str, str]]:
+    """The text people know for the values its filters use ("sales_ct" -> "SCT"), by column."""
+    data_set = DATA_SETS.get((definition or {}).get("dataset"))
+    labels: dict[str, dict[str, str]] = {}
+    for item in (definition or {}).get("filters") or []:
+        column = data_set.columns.get(item.get("column")) if data_set else None
+        if column is not None and column.display and isinstance(item.get("value"), list):
+            labels.setdefault(column.key, {}).update({value: column.display(value) for value in item["value"]})
+    return labels
+
+
 def _report_dict(report: SavedReport, user: User, owner_name: Optional[str]) -> dict:
     mine = _is_owner(report, user)
     return {
@@ -107,6 +118,7 @@ def _report_dict(report: SavedReport, user: User, owner_name: Optional[str]) -> 
         "name": report.name,
         "description": report.description,
         "definition": report.definition,
+        "value_labels": _value_labels(report.definition),
         "dataset_label": getattr(DATA_SETS.get((report.definition or {}).get("dataset")), "label", None),
         "shared_role_ids": report.shared_role_ids or [],
         "owner_name": owner_name,
@@ -246,7 +258,11 @@ async def export_report(body: RunBody, db: AsyncSession = Depends(get_db), user:
     total = await service.count_rows(db, query)
     ensure_within_export_limit(total)
     columns = [(column.label, lambda row, key=column.key: row[key]) for column in query.columns]
-    return csv_response(name, stream_csv(columns, service.row_batches(db, query, total)), row_count=total)
+    lines = stream_csv(columns, service.row_batches(db, query, total))
+    headers = dict(csv_response(name, lines, row_count=total).headers)
+    # Sent whole, not streamed: the request logger replays a POST's body, and a streamed
+    # answer stops after its first part when that happens.
+    return Response("".join([part async for part in lines]), headers=headers)
 
 
 @feature.get("/reports")
