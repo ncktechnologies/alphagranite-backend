@@ -91,7 +91,7 @@ def test_turnaround_times_counts_every_stage_in_working_days():
 
 
 def test_service_level_counts_cycle_and_stage_days_in_working_days():
-    source = inspect.getsource(reports.get_owner_service_level_report)
+    source = inspect.getsource(reports._service_level)
     assert "cycle_day = business_days_between(template_completed_at, completion_date)" in source
     assert "days_since_template = business_days_between(template_completed_at, now_dt)" in source
     assert "days_in_stage = business_days_between(stage_anchor, now_dt)" in source

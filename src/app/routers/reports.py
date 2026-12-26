@@ -68,6 +68,7 @@ from src.app.service.performance_data import (
     weekly_overhead_for_year,
 )
 from src.app.service.monthly_end_of_month_status_report import send_monthly_end_of_month_status_report
+from src.app.service.report_drill import ReportFigures, day_text, period_text, register_report, without_drills
 from src.app.utils.helpers import error_response, app_now, to_app_tz, app_today
 from src.app.utils.redo import apply_ag_redo_revenue
 
@@ -2387,7 +2388,7 @@ def _xlsx_bytes(report_key: str, data: dict, layout: str = "default") -> bytes:
 
 def _unwrap_success_data(response) -> dict:
     payload = json.loads(response.body.decode("utf-8"))
-    return payload.get("data", {})
+    return without_drills(payload.get("data", {}))
 
 
 @router.get("/reports/owner/overview", response_model=SuccessResponse[dict])
@@ -2643,7 +2644,18 @@ async def get_owner_redo_analysis_report(
     current_user: User = Depends(get_current_user),
 ):
     """Analyze AG redo performance with monthly cut completion baseline and annual summary."""
+    data, _figures = await _redo_analysis(db, start_date, end_date, month, year, top_n)
+    return success_response(data, "Owner redo analysis report generated")
 
+
+async def _redo_analysis(
+    db: AsyncSession,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    month: Optional[int] = None,
+    year: Optional[int] = None,
+    top_n: int = 10,
+) -> tuple[dict, ReportFigures]:
     if month is not None or year is not None:
         effective_year = year or app_today().year
         effective_month = month or app_today().month
@@ -2679,6 +2691,12 @@ async def get_owner_redo_analysis_report(
 
     current_month_start, current_month_end = _month_bounds(app_today().year, app_today().month)
     annual_year = year or (start_dt.year if start_dt else app_today().year)
+    first_day = start_dt.date() if start_dt else None
+    last_day = end_dt.date() if end_dt else None
+    figures = ReportFigures("redo-analysis", period_text(first_day, last_day), start_date=first_day, end_date=last_day)
+    figures.define("cut_fabs", "FABs with Cut Saw and Cut WJ finished (AG Redo FABs left out)")
+    figures.define("revised", "FABs created in the period that were revised")
+    figures.define("redos", "AG Redo FABs")
 
     normalized_plan = func.lower(func.trim(PlanningSection.plan_name))
     ag_redo_filter = func.lower(func.coalesce(Fab.fab_type, "")) == "ag redo"
@@ -2700,14 +2718,15 @@ async def get_owner_redo_analysis_report(
         .subquery("cut_wj_completed_fabs_subquery")
     )
 
-    total_fabs_for_period = (
+    figures.add("cut_fabs", (
         await db.execute(
-            select(func.count(Fab.id))
+            select(Fab.id)
             .select_from(Fab)
             .join(cut_wj_completed_fabs_subquery, cut_wj_completed_fabs_subquery.c.fab_id == Fab.id)
             .where(~ag_redo_filter)
         )
-    ).scalar() or 0
+    ).scalars())
+    total_fabs_for_period = figures.figures["cut_fabs"].count
 
     # Current month AG redo widgets.
     current_month_ag_redo_count = (
@@ -2726,15 +2745,16 @@ async def get_owner_redo_analysis_report(
             select(func.count(Fab.id)).where(Fab.created_at >= start_dt, Fab.created_at <= end_dt)
         )
     ).scalar() or 0
-    previous_revised_fabs = (
+    figures.add("revised", (
         await db.execute(
-            select(func.count(Fab.id)).where(
+            select(Fab.id).where(
                 Fab.revised.is_(True),
                 Fab.created_at >= start_dt,
                 Fab.created_at <= end_dt,
             )
         )
-    ).scalar() or 0
+    ).scalars())
+    previous_revised_fabs = figures.figures["revised"].count
     redo_rate = round((previous_revised_fabs / previous_total_fabs) * 100, 2) if previous_total_fabs else 0.0
 
     selected_period_ag_redo_rows = (
@@ -2848,6 +2868,7 @@ async def get_owner_redo_analysis_report(
     redo_by_department_map: dict[int, dict] = {}
     redo_by_employee_map: dict[int, dict] = {}
     redo_total_cost_rows: list[dict] = []
+    redos_by_department: dict[Optional[int], dict] = {}  # chart: like the rows, plus the redos with no department
     top_accounts_map: dict[int, dict] = {}
     top_jobs_map: dict[int, dict] = {}
 
@@ -2858,6 +2879,23 @@ async def get_owner_redo_analysis_report(
         redo_value = _redo_value(row)
         redo_total_cost_value = _redo_total_cost(row)
         job_meta = job_account_map.get(int(row.job_id) if row.job_id is not None else -1, {})
+        department_label = (
+            department_name_map.get(department_id, f"Department {department_id}") if department_id is not None else "No department"
+        )
+        figures.add("redos", [row.id])
+        for figure_name, label in (
+            (f"department:{department_id}", department_label),
+            (f"employee:{employee_id}", employee_name_map.get(employee_id, f"User {employee_id}")),
+            (f"account:{job_meta.get('account_id')}", job_meta.get("account_name") or "Unassigned Account"),
+            (f"job:{row.job_id}", f"job {job_meta.get('job_number') or row.job_id}"),
+        ):
+            figures.define(figure_name, f"AG Redo FABs, {label}")
+            figures.add(figure_name, [row.id])
+        chart_bucket = redos_by_department.setdefault(
+            department_id, {"department_id": department_id, "label": department_label, "redo_count": 0, "redo_total_cost": 0.0}
+        )
+        chart_bucket["redo_count"] += 1
+        chart_bucket["redo_total_cost"] += redo_total_cost_value
 
         if department_id is not None:
             dept_bucket = redo_by_department_map.setdefault(
@@ -2966,6 +3004,14 @@ async def get_owner_redo_analysis_report(
     redo_total_cost_rows = sorted(redo_total_cost_rows, key=lambda x: x["redo_total_cost"], reverse=True)
     top_accounts_with_redo = sorted(top_accounts_map.values(), key=lambda x: x["redo_count"], reverse=True)[:top_n]
     top_jobs_with_redo = sorted(top_jobs_map.values(), key=lambda x: x["redo_count"], reverse=True)[:top_n]
+    for name, id_field, rows in (
+        ("department", "department_id", redo_by_department),
+        ("employee", "employee_id", redo_by_employee),
+        ("account", "account_id", top_accounts_with_redo),
+        ("job", "job_id", top_jobs_with_redo),
+    ):
+        for row in rows:
+            row["drills"] = figures.drills(redo_count=f"{name}:{row[id_field]}")
 
     # Keep stage breakdown for compatibility; scoped to AG redo rows.
     stage_redo_query = (
@@ -3005,10 +3051,23 @@ async def get_owner_redo_analysis_report(
     ).all()
 
     annual_fab_count_by_month: dict[int, int] = defaultdict(int)
-    for month_bucket, _fab_id in annual_cut_wj_rows:
+    for month_no in range(1, 13):
+        month_label = f"{calendar.month_name[month_no]} {annual_year}"
+        figures.define(f"month_fabs:{month_no}", f"FABs with Cut Saw and Cut WJ finished, {month_label}")
+        figures.define(f"month_redos:{month_no}", f"AG Redo FABs, {month_label}")
+    for month_bucket, fab_id in annual_cut_wj_rows:
         month_number = month_bucket.month if month_bucket else None
         if month_number is not None:
             annual_fab_count_by_month[month_number] += 1
+            figures.add(f"month_fabs:{month_number}", [fab_id])
+
+    annual_redo_fabs = await db.execute(
+        select(func.extract("month", Fab.created_at), Fab.id).where(
+            ag_redo_filter, func.extract("year", Fab.created_at) == annual_year
+        )
+    )
+    for month_number, fab_id in annual_redo_fabs:
+        figures.add(f"month_redos:{int(month_number)}", [fab_id])
 
     annual_redo_rows = (
         await db.execute(
@@ -3061,6 +3120,10 @@ async def get_owner_redo_analysis_report(
                 "total_square_footage": redo_sqft,
                 "total_redo_value": redo_value,
                 "increase_decrease_value": increase_decrease_value,
+                "drills": figures.drills(
+                    total_number_of_fabs=f"month_fabs:{month_no}",
+                    total_number_of_ag_redo_fabs=f"month_redos:{month_no}",
+                ),
             }
         )
 
@@ -3075,12 +3138,27 @@ async def get_owner_redo_analysis_report(
         "total_ag_redo_sq_ft": total_ag_redo_sqft,
         "total_ag_redo_dollar_value": total_ag_redo_value,
         "redo_total_cost": round(sum(row["redo_total_cost"] for row in redo_total_cost_rows), 2),
+        # What redo_rate_percent is worked out from.
+        "redo_rate_revised_fabs": previous_revised_fabs,
+        "redo_rate_created_fabs": previous_total_fabs,
     }
+    department_series = [
+        {
+            **bucket,
+            "redo_total_cost": round(bucket["redo_total_cost"], 2),
+            "drills": figures.drills(redo_count=f"department:{bucket['department_id']}"),
+        }
+        for bucket in sorted(redos_by_department.values(), key=lambda item: (-item["redo_count"], item["label"] or ""))
+    ]
 
-    return success_response(
+    return (
         {
             "period": period_payload,
             "summary": summary,
+            "summary_drills": figures.drills(
+                total_fabs="cut_fabs", ag_redo_fabs_period="redos", redo_rate_percent="revised", redo_total_cost="redos",
+            ),
+            "series": {"redos_by_department": department_series},
             "redo_by_stage": stage_redo,
             "redo_by_department": redo_by_department,
             "redo_by_employee": redo_by_employee,
@@ -3089,7 +3167,7 @@ async def get_owner_redo_analysis_report(
             "top_jobs_with_redo": top_jobs_with_redo,
             "redo_annual_summary": annual_summary,
         },
-        "Owner redo analysis report generated",
+        figures,
     )
 
 
@@ -3101,6 +3179,20 @@ async def get_owner_shop_status_report(
     current_user: User = Depends(get_current_user),
 ):
     """Current shop load by stage with aging and stalled-work indicators."""
+    data, _figures = await _shop_status(db, start_date, end_date)
+    return success_response(data, "Owner shop status report generated")
+
+
+SHOP_STATUS_WHY = "A FAB with work in two shop stages is counted in each of them."
+
+
+def _shop_status_stage_label(stage_name: str) -> str:
+    return " ".join(word.upper() if word in {"cnc", "wj", "ct", "sct"} else word.capitalize() for word in stage_name.split())
+
+
+async def _shop_status(
+    db: AsyncSession, start_date: Optional[date] = None, end_date: Optional[date] = None
+) -> tuple[dict, ReportFigures]:
     start_dt, end_dt = _range_bounds(start_date, end_date)
 
     filters = []
@@ -3217,6 +3309,16 @@ async def get_owner_shop_status_report(
             existing["sqft"] = max(existing["sqft"], _to_float(total_sqft))
             existing["linear_ft"] = max(existing["linear_ft"], _to_float(saw_cut_lnft))
 
+    period = f"FABs created {period_text(start_date, end_date)}" if start_date or end_date else "All dates"
+    figures = ReportFigures("shop-status", period, start_date=start_date, end_date=end_date)
+    figures.define("fabs", "FABs in the listed stages")
+    stage_records = ("stage record", "stage records")
+    figures.define("entries", "FABs by stage", stage_records, SHOP_STATUS_WHY)
+    figures.define("stalled", "FABs with no change for more than 14 days", stage_records, SHOP_STATUS_WHY)
+    figures.define("oldest", "Longest without a change", stage_records, SHOP_STATUS_WHY)
+    ages = [entry["age_days"] for entries in stage_fab_map.values() for entry in entries.values()]
+    oldest_age = max(ages, default=0)
+
     stage_status = []
     for stage_name, fab_entries in stage_fab_map.items():
         fab_values = list(fab_entries.values())
@@ -3241,9 +3343,27 @@ async def get_owner_shop_status_report(
             }
         )
 
+        stage_label = _shop_status_stage_label(stage_name)
+        figures.define(f"stage:{stage_name}", f"FABs in {stage_label}")
+        figures.define(f"stalled:{stage_name}", f"FABs in {stage_label} with no change for more than 14 days")
+        figures.define(f"moving:{stage_name}", f"FABs in {stage_label} changed in the last 14 days")
+        for fab_id, entry in fab_entries.items():
+            stalled = entry["age_days"] > 14
+            names = [f"stage:{stage_name}", f"{'stalled' if stalled else 'moving'}:{stage_name}", "entries"]
+            if stalled:
+                names.append("stalled")
+            if entry["age_days"] == oldest_age:
+                names.append("oldest")
+            for name in names:
+                figures.add(name, [fab_id])
+        stage_status[-1]["drills"] = figures.drills(
+            fab_count=f"stage:{stage_name}", stalled_over_14_days=f"stalled:{stage_name}"
+        )
+
     stage_status.sort(key=lambda row: (row["fab_count"], row["total_sqft"], row["total_linear_ft"]), reverse=True)
 
     unique_fab_ids = {fab_id for per_stage in stage_fab_map.values() for fab_id in per_stage.keys()}
+    figures.add("fabs", unique_fab_ids)
 
     summary = {
         "stage_count": len(stage_status),
@@ -3251,17 +3371,35 @@ async def get_owner_shop_status_report(
         "total_stalled_over_14_days": int(sum(int(row["stalled_over_14_days"]) for row in stage_status)),
         "total_sqft": round(sum(_to_float(row["total_sqft"]) for row in stage_status), 2),
         "total_linear_ft": round(sum(_to_float(row["total_linear_ft"]) for row in stage_status), 2),
+        "avg_age_days": round(sum(ages) / len(ages), 2) if ages else 0.0,
+        "max_age_days": oldest_age,
     }
 
-    return success_response(
+    return (
         {
             "period": {
                 "start_date": start_date.isoformat() if start_date else None,
                 "end_date": end_date.isoformat() if end_date else None,
             },
             "summary": summary,
+            "summary_drills": figures.drills(
+                total_fabs="fabs", total_stalled_over_14_days="stalled", max_age_days="oldest", stage_records="entries",
+            ),
+            "series": {
+                "fabs_by_stage": [
+                    {
+                        "stage": row["stage"],
+                        "label": _shop_status_stage_label(row["stage"]),
+                        "moving": row["fab_count"] - row["stalled_over_14_days"],
+                        "stalled": row["stalled_over_14_days"],
+                        "drills": figures.drills(moving=f"moving:{row['stage']}", stalled=f"stalled:{row['stage']}"),
+                    }
+                    for row in stage_status
+                ]
+            },
+            "stage_status": stage_status,
         },
-        "Owner shop status report generated",
+        figures,
     )
 
 
@@ -4220,12 +4358,32 @@ async def get_owner_install_performance_report(
     current_user: User = Depends(get_current_user),
 ):
     """Installer-focused output and labor efficiency based on completion and timer data."""
+    data, _figures = await _install_performance(db, start_date, end_date, installer_id, installer_name, top_n)
+    return success_response(data, "Owner install performance report generated")
+
+
+async def _install_performance(
+    db: AsyncSession,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    installer_id: Optional[int] = None,
+    installer_name: Optional[str] = None,
+    top_n: int = 25,
+) -> tuple[dict, ReportFigures]:
     effective_end_date = end_date or start_date or app_today()
     effective_start_date = start_date or end_date or (effective_end_date - timedelta(days=6))
     if effective_start_date > effective_end_date:
         effective_start_date, effective_end_date = effective_end_date, effective_start_date
 
     start_dt, end_dt = _range_bounds(effective_start_date, effective_end_date)
+    figures = ReportFigures(
+        "install-performance", period_text(effective_start_date, effective_end_date), start_date=effective_start_date,
+        end_date=effective_end_date, installer_id=installer_id, installer_name=installer_name or None, top_n=top_n,
+    )
+    installs_figure = dict(unit=("install", "installs"), why="A FAB with more than one install record is counted once for each.")
+    timers_figure = dict(unit=("timer session", "timer sessions"), why="A FAB is counted once for every timer session on it.")
+    figures.define("installs", "Installs", **installs_figure)
+    figures.define("timers", "Installer timer sessions", **timers_figure)
 
     matched_installer_ids: Optional[list[int]] = None
     if installer_name:
@@ -4253,7 +4411,7 @@ async def get_owner_install_performance_report(
         ).all()
         matched_installer_ids = [row[0] for row in matched_user_rows]
         if not matched_installer_ids:
-            return success_response(
+            return (
                 {
                     "period": {
                         "start_date": effective_start_date.isoformat() if effective_start_date else None,
@@ -4270,10 +4428,13 @@ async def get_owner_install_performance_report(
                         "total_labor_cost": 0.0,
                         "portfolio_labor_cost_per_sqft": 0.0,
                         "portfolio_sqft_per_hour": 0.0,
+                        "total_completed_installs": 0,
                     },
+                    "summary_drills": {},
+                    "series": {"sqft_by_installer": []},
                     "installer_breakdown": [],
                 },
-                "Owner install performance report generated",
+                figures,
             )
 
     completion_filters = []
@@ -4397,11 +4558,31 @@ async def get_owner_install_performance_report(
     installer_rows.sort(key=lambda x: (x["sqft_installed"], x["completed_installs"]), reverse=True)
     installer_rows = installer_rows[:top_n]
 
+    # The FABs behind the rows shown: installs, and the timer sessions the hours are summed from.
+    session_query = select(InstallerJobTimerSession.installer_id, InstallerJobTimerSession.fab_id)
+    if timer_filters:
+        session_query = session_query.where(and_(*timer_filters))
+    fabs_by_installer = {"installs": defaultdict(list), "timers": defaultdict(list)}
+    for person_id, fab_id, _sqft, _completed_at in completion_rows:
+        fabs_by_installer["installs"][person_id].append(fab_id)
+    for person_id, fab_id in (await db.execute(session_query)).all():
+        fabs_by_installer["timers"][person_id].append(fab_id)
+    for row in installer_rows:
+        person_id = row["installer_id"]
+        figures.define(f"installs:{person_id}", f"Installs by {row['installer_name']}", **installs_figure)
+        figures.define(f"timers:{person_id}", f"Timer sessions of {row['installer_name']}", **timers_figure)
+        for kind, by_person in fabs_by_installer.items():
+            figures.add(kind, by_person[person_id])
+            figures.add(f"{kind}:{person_id}", by_person[person_id])
+        row["drills"] = figures.drills(
+            completed_installs=f"installs:{person_id}", sqft_installed=f"installs:{person_id}", work_hours=f"timers:{person_id}",
+        )
+
     total_sqft_installed = round(sum(row["sqft_installed"] for row in installer_rows), 2)
     total_work_hours = round(sum(row["work_hours"] for row in installer_rows), 2)
     total_labor_cost = round(sum(row["labor_cost"] for row in installer_rows), 2)
 
-    return success_response(
+    return (
         {
             "period": {
                 "start_date": effective_start_date.isoformat() if effective_start_date else None,
@@ -4418,10 +4599,27 @@ async def get_owner_install_performance_report(
                 "total_labor_cost": total_labor_cost,
                 "portfolio_labor_cost_per_sqft": round((total_labor_cost / total_sqft_installed), 2) if total_sqft_installed else 0.0,
                 "portfolio_sqft_per_hour": round((total_sqft_installed / total_work_hours), 2) if total_work_hours else 0.0,
+                "total_completed_installs": sum(row["completed_installs"] for row in installer_rows),
+            },
+            "summary_drills": figures.drills(
+                total_sqft_installed="installs", total_completed_installs="installs", total_work_hours="timers",
+                total_labor_cost="timers",
+            ),
+            "series": {
+                "sqft_by_installer": [
+                    {
+                        "installer_id": row["installer_id"],
+                        "label": row["installer_name"],
+                        "sqft_installed": row["sqft_installed"],
+                        "drills": figures.drills(sqft_installed=f"installs:{row['installer_id']}"),
+                    }
+                    for row in installer_rows
+                    if row["completed_installs"]
+                ]
             },
             "installer_breakdown": installer_rows,
         },
-        "Owner install performance report generated",
+        figures,
     )
 
 
@@ -4442,6 +4640,45 @@ async def get_owner_weekly_trends_report(
     else:
         start_dt = app_now() - timedelta(days=weeks * 7)
         end_dt = None
+    data, _figures = await _weekly_trends(db, start_dt, end_dt)
+    return success_response({"weeks": weeks, **data}, "Owner weekly trends report generated")
+
+
+# Figure per column of the weekly rows: name -> (label, unit, why one FAB can be counted more than once).
+_INSTALL_RECORDS = (("install", "installs"), "A FAB with more than one install record is counted once for each.")
+_TEMPLATE_RECORDS = (("template", "templates"), "A FAB that was templated more than once is counted once for each.")
+_WEEKLY_FIGURES = {
+    "fabs": ("FABs created", ("FAB", "FABs"), None),
+    "installed": ("Installs completed", *_INSTALL_RECORDS),
+    "not_installed": ("Installs not completed", *_INSTALL_RECORDS),
+    "templated": ("Templates completed", *_TEMPLATE_RECORDS),
+    "not_templated": ("Templates not completed", *_TEMPLATE_RECORDS),
+}
+_WEEKLY_COLUMNS = {
+    "fabs_created": "fabs", "revenue": "fabs", "gross_profit": "fabs",
+    "installs_completed": "installed", "sqft_installed": "installed", "installs_not_completed": "not_installed",
+    "sqft_templated": "templated", "sqft_not_templated": "not_templated",
+}
+
+
+async def _weekly_trends(
+    db: AsyncSession, start_at: Optional[datetime] = None, end_at: Optional[datetime] = None
+) -> tuple[dict, ReportFigures]:
+    start_dt, end_dt = start_at, end_at
+    # The exact times, because the default range starts at the time of day the report is opened.
+    figures = ReportFigures(
+        "weekly-trends", period_text(start_dt.date() if start_dt else None, end_dt.date() if end_dt else None),
+        start_at=start_dt, end_at=end_dt,
+    )
+    for name, (label, unit, why) in _WEEKLY_FIGURES.items():
+        figures.define(name, label, unit, why)
+
+    def _note(name: str, week_key: str, fab_id: Optional[int]) -> None:
+        label, unit, why = _WEEKLY_FIGURES[name]
+        week_name = f"{name}:{week_key}"
+        figures.define(week_name, f"{label}, week starting {day_text(date.fromisoformat(week_key))}", unit, why)
+        figures.add(name, [fab_id])
+        figures.add(week_name, [fab_id])
 
     week_bucket = func.date_trunc(literal_column("'week'"), Fab.created_at)
 
@@ -4464,6 +4701,8 @@ async def get_owner_weekly_trends_report(
     fab_week_rows = (
         await db.execute(fab_query)
     ).all()
+    for week_start, fab_id in await db.execute(select(week_bucket, Fab.id).where(*fab_filters)):
+        _note("fabs", week_start.date().isoformat(), fab_id)
 
     install_activity_date = func.coalesce(InstallCompletion.completion_date, InstallCompletion.install_date)
     install_filters = []
@@ -4473,6 +4712,7 @@ async def get_owner_weekly_trends_report(
         install_activity_date.label("activity_date"),
         InstallCompletion.is_completed,
         InstallCompletion.total_sqft_installed,
+        InstallCompletion.fab_id,
     )
     if install_filters:
         install_query = install_query.where(and_(*install_filters))
@@ -4489,6 +4729,7 @@ async def get_owner_weekly_trends_report(
         template_activity_date.label("activity_date"),
         Templating.total_sqft,
         Templating.is_completed,
+        Templating.fab_id,
     )
     if template_filters:
         template_query = template_query.where(and_(*template_filters))
@@ -4533,12 +4774,13 @@ async def get_owner_weekly_trends_report(
             "sqft_installed": 0.0,
         }
     )
-    for activity_at, is_completed, sqft_installed in install_rows:
+    for activity_at, is_completed, sqft_installed, fab_id in install_rows:
         if activity_at is None:
             continue
         activity_day = activity_at.date() if hasattr(activity_at, "date") else activity_at
         week_start = activity_day - timedelta(days=activity_day.weekday())
         key = week_start.isoformat()
+        _note("installed" if is_completed else "not_installed", key, fab_id)
         if bool(is_completed):
             installs_by_week[key]["installs_completed"] += 1
             installs_by_week[key]["sqft_installed"] += _to_float(sqft_installed)
@@ -4551,12 +4793,13 @@ async def get_owner_weekly_trends_report(
             "sqft_not_templated": 0.0,
         }
     )
-    for activity_at, total_sqft, is_completed in template_rows:
+    for activity_at, total_sqft, is_completed, fab_id in template_rows:
         if activity_at is None:
             continue
         activity_day = activity_at.date() if hasattr(activity_at, "date") else activity_at
         week_start = activity_day - timedelta(days=activity_day.weekday())
         key = week_start.isoformat()
+        _note("templated" if is_completed else "not_templated", key, fab_id)
         if bool(is_completed):
             templates_by_week[key]["sqft_templated"] += _to_float(total_sqft)
         else:
@@ -4576,17 +4819,34 @@ async def get_owner_weekly_trends_report(
         by_week[key]["sqft_not_templated"] = round(values["sqft_not_templated"], 2)
 
     weekly_rows = [by_week[key] for key in sorted(by_week.keys())]
+    summary = {column: sum(row[column] for row in weekly_rows) for column in _WEEKLY_COLUMNS}
+    for row in weekly_rows:
+        row["drills"] = figures.drills(**{column: f"{name}:{row['week_start']}" for column, name in _WEEKLY_COLUMNS.items()})
 
-    return success_response(
+    return (
         {
-            "weeks": weeks,
             "period": {
                 "from_date": start_dt.date().isoformat() if start_dt else None,
                 "to_date": end_dt.date().isoformat() if end_dt else None,
             },
+            "summary": {
+                key: round(value, 2) if isinstance(value, float) else value for key, value in summary.items()
+            },
+            "summary_drills": figures.drills(**_WEEKLY_COLUMNS),
+            "series": {
+                "sqft_by_week": [
+                    {
+                        "week_start": row["week_start"],
+                        "sqft_templated": row["sqft_templated"],
+                        "sqft_installed": row["sqft_installed"],
+                        "drills": {key: row["drills"][key] for key in ("sqft_templated", "sqft_installed")},
+                    }
+                    for row in weekly_rows
+                ]
+            },
             "weekly_trends": weekly_rows,
         },
-        "Owner weekly trends report generated",
+        figures,
     )
 
 
@@ -7457,7 +7717,48 @@ async def get_owner_service_level_report(
     current_user: User = Depends(get_current_user),
 ):
     """Service-level report with KPI widgets, stage heat map, and Fab-level bottleneck rows."""
+    data, _figures = await _service_level(
+        db, start_date, end_date, date_basis, sla_days, stage, status, sort_by, sort_order, breach_limit
+    )
+    return success_response(data, "Owner service level report generated")
+
+
+_AGING_BUCKETS = {
+    "0_7_days": "0-7 days", "8_14_days": "8-14 days", "15_30_days": "15-30 days", "31_plus_days": "31+ days",
+}
+
+
+async def _service_level(
+    db: AsyncSession,
+    start_date: Optional[date] = None,
+    end_date: Optional[date] = None,
+    date_basis: str = "completed",
+    sla_days: int = 14,
+    stage: Optional[str] = None,
+    status: Optional[str] = None,
+    sort_by: str = "stage",
+    sort_order: str = "asc",
+    breach_limit: int = 500,
+) -> tuple[dict, ReportFigures]:
     start_dt, end_dt = _range_bounds(start_date, end_date)
+    figures = ReportFigures(
+        "service-level", period_text(start_date, end_date), start_date=start_date, end_date=end_date,
+        date_basis=date_basis, sla_days=sla_days, stage=stage or None, status=status or None,
+    )
+    installs_figure = dict(unit=("install", "installs"), why="A FAB with more than one install record is counted once for each.")
+    figures.define("completed", "Completed installs", **installs_figure)
+    figures.define("on_time", "Installs completed on or before the due date", **installs_figure)
+    figures.define("cycle", "Installs with a cycle time", **installs_figure)
+    open_figure = dict(
+        unit=("line", "lines"),
+        why="The report has one line per revision, so a FAB with several revisions is counted once for each.",
+    )
+    color_labels = {"green": "on track", "yellow": "at risk", "red": "over SLA"}
+    figures.define("active", "Active FABs", **open_figure)
+    figures.define("backlog", "Open backlog", **open_figure)
+    figures.define("oldest", "Oldest open FAB")
+    for color, color_label in color_labels.items():
+        figures.define(f"risk:{color}", f"FABs {color_label}", **open_figure)
 
     templating_exists = (
         select(Templating.id)
@@ -7641,10 +7942,13 @@ async def get_owner_service_level_report(
             on_time_eligible += 1
             if completion_date is not None and completion_date <= due_date:
                 on_time_count += 1
+                figures.add("on_time", [fab_id])
 
         cycle_day = business_days_between(template_completed_at, completion_date)
+        figures.add("completed", [fab_id])
         if cycle_day is not None:
             cycle_days.append(cycle_day)
+            figures.add("cycle", [fab_id])
 
         cycle_rows.append(
             {
@@ -7785,6 +8089,13 @@ async def get_owner_service_level_report(
         "Final Programming",
         "CNC",
     ]
+    for bucket_key, bucket_label in _AGING_BUCKETS.items():
+        figures.define(f"age:{bucket_key}", f"FABs in their stage for {bucket_label}", **open_figure)
+    for stage_name in stage_display_names:
+        figures.define(f"stage:{stage_name}", f"FABs in {stage_name}", **open_figure)
+        for color, color_label in color_labels.items():
+            figures.define(f"stage:{stage_name}:{color}", f"FABs in {stage_name}, {color_label}", **open_figure)
+    figures.add("active", [row[0] for row in backlog_rows])
     stage_rollup: dict[str, dict] = {
         stage_name: {
             "green": 0,
@@ -7930,13 +8241,16 @@ async def get_owner_service_level_report(
 
         age_days = days_in_stage
         if age_days <= 7:
-            bucket_totals["0_7_days"] += 1
+            age_bucket = "0_7_days"
         elif age_days <= 14:
-            bucket_totals["8_14_days"] += 1
+            age_bucket = "8_14_days"
         elif age_days <= 30:
-            bucket_totals["15_30_days"] += 1
+            age_bucket = "15_30_days"
         else:
-            bucket_totals["31_plus_days"] += 1
+            age_bucket = "31_plus_days"
+        bucket_totals[age_bucket] += 1
+        for figure_name in ("backlog", f"age:{age_bucket}", f"risk:{risk_color}"):
+            figures.add(figure_name, [fab_id])
 
         if risk_color == "green":
             total_green += 1
@@ -7949,6 +8263,8 @@ async def get_owner_service_level_report(
             stage_rollup[stage_name][risk_color] += 1
             stage_rollup[stage_name]["total_wip"] += 1
             stage_rollup[stage_name]["total_age_days"] += age_days
+            figures.add(f"stage:{stage_name}", [fab_id])
+            figures.add(f"stage:{stage_name}:{risk_color}", [fab_id])
 
         if oldest_open_job is None or age_days > oldest_open_job["age_days"]:
             oldest_open_job = {
@@ -8021,11 +8337,12 @@ async def get_owner_service_level_report(
     total_breach_count = len(breach_details)
     breach_details = breach_details[:breach_limit]
 
+    if oldest_open_job is not None:
+        figures.add("oldest", [oldest_open_job["fab_id"]])
+
     aging_backlog = [
-        {"bucket": "0-7 days", "count": bucket_totals["0_7_days"]},
-        {"bucket": "8-14 days", "count": bucket_totals["8_14_days"]},
-        {"bucket": "15-30 days", "count": bucket_totals["15_30_days"]},
-        {"bucket": "31+ days", "count": bucket_totals["31_plus_days"]},
+        {"bucket": bucket_label, "count": bucket_totals[bucket_key], "drills": figures.drills(count=f"age:{bucket_key}")}
+        for bucket_key, bucket_label in _AGING_BUCKETS.items()
     ]
 
     stage_bottleneck_heat_map = []
@@ -8045,6 +8362,10 @@ async def get_owner_service_level_report(
                 "total_wip": total_wip,
                 "avg_days": avg_days,
                 "sla_breach_percent": round((row["red"] / total_wip) * 100, 2) if total_wip else 0.0,
+                "drills": figures.drills(
+                    total_wip=f"stage:{stage_name}",
+                    **{color: f"stage:{stage_name}:{color}" for color in color_labels},
+                ),
             }
         )
 
@@ -8071,7 +8392,7 @@ async def get_owner_service_level_report(
     else:
         fab_status_rows.sort(key=lambda row: (row.get("current_stage") or "").lower(), reverse=reverse_sort)
 
-    return success_response(
+    return (
         {
             "title": "Service Level Report",
             "period": {
@@ -8103,6 +8424,21 @@ async def get_owner_service_level_report(
                 "cycle_time_min_days": cycle_stats["min_days"],
                 "cycle_time_max_days": cycle_stats["max_days"],
             },
+            "summary_drills": figures.drills(
+                total_completed="completed", on_time_percent="on_time", open_backlog_count="backlog",
+                sla_breach_count="risk:red", total_active_fab_ids="active", on_track_green="risk:green",
+                at_risk_yellow="risk:yellow", overdue_red="risk:red", avg_cycle_time_days="cycle", oldest_open_job="oldest",
+            ),
+            "series": {
+                "fabs_by_stage": [
+                    {
+                        "stage": row["stage"],
+                        **{color: row[color] for color in color_labels},
+                        "drills": {color: row["drills"][color] for color in color_labels},
+                    }
+                    for row in stage_bottleneck_heat_map
+                ]
+            },
             "stage_bottleneck_heat_map": stage_bottleneck_heat_map,
             "sla_rules": {
                 "green": "At or below target days for the FAB type and stage",
@@ -8126,8 +8462,36 @@ async def get_owner_service_level_report(
             "breach_details": breach_details,
             "completed_rows": cycle_rows,
         },
-        "Owner service level report generated",
+        figures,
     )
+
+
+# --------------------------------------------------------------------------------------
+# Drill-down: how a drill key's filters are read back (see service/report_drill.py)
+# --------------------------------------------------------------------------------------
+
+def _figures_of(build):
+    async def figures_only(db: AsyncSession, **params) -> ReportFigures:
+        return (await build(db, **params))[1]
+
+    return figures_only
+
+
+_PERIOD_PARAMS = {"start_date": date.fromisoformat, "end_date": date.fromisoformat}
+register_report("redo-analysis", title="Redo Analysis", build=_figures_of(_redo_analysis), params=_PERIOD_PARAMS)
+register_report("shop-status", title="Shop Status", build=_figures_of(_shop_status), params=_PERIOD_PARAMS)
+register_report(
+    "install-performance", title="Install Performance", build=_figures_of(_install_performance),
+    params={**_PERIOD_PARAMS, "installer_id": int, "installer_name": str, "top_n": int},
+)
+register_report(
+    "weekly-trends", title="Install & Template Trends", build=_figures_of(_weekly_trends),
+    params={"start_at": datetime.fromisoformat, "end_at": datetime.fromisoformat},
+)
+register_report(
+    "service-level", title="Service Level", build=_figures_of(_service_level),
+    params={**_PERIOD_PARAMS, "date_basis": str, "sla_days": int, "stage": str, "status": str},
+)
 
 
 @router.get("/reports/owner/installer-rates", response_model=SuccessResponse[list[dict]])

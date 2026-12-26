@@ -15,6 +15,7 @@ from src.app.database.user import User
 from src.app.database.work_station import WorkStation
 from src.app.interface.generated_schemas import PlanningSection
 from src.app.routers import dashboard, fabs, operators, reports, shop_cut_plan
+from src.app.service.report_drill import without_drills
 from src.app.utils.helpers import app_today
 
 
@@ -44,7 +45,7 @@ def _decode_success_response(response: JSONResponse) -> dict[str, Any]:
     if isinstance(response, dict):
         return response.get("data") or {}
     payload = json.loads(response.body.decode("utf-8"))
-    return payload.get("data") or {}
+    return without_drills(payload.get("data") or {})
 
 
 def _parse_optional_date(value: Any, field_name: str) -> Optional[date]:
