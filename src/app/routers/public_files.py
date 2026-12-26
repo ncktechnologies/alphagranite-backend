@@ -7,11 +7,12 @@ from fastapi import APIRouter
 from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 
 from src.app.database import get_db
 from src.app.database.file import File
 from src.app.utils.helpers import error_response
+from src.app.service.pdf_clean_copy import pdf_to_serve
 
 router = APIRouter()
 
@@ -79,7 +80,11 @@ async def download_file(filename: str):
 
 
 @router.get("/files/{file_id}/view")
-async def public_view_file(file_id: int, db: AsyncSession = Depends(get_db)):
+async def public_view_file(
+    file_id: int,
+    original: bool = Query(False, description="true = the stored file exactly as uploaded (PDFs are otherwise served with stacked image strips merged)"),
+    db: AsyncSession = Depends(get_db),
+):
     """Public endpoint to stream files inline by file ID."""
     file_expr: Any = File
     file_result = await db.execute(select(File).where(file_expr.id == file_id))
@@ -101,8 +106,9 @@ async def public_view_file(file_id: int, db: AsyncSession = Depends(get_db)):
     disposition = "inline" if media_type == "application/pdf" or media_type.startswith("image/") else "attachment"
     filename = db_file.name or absolute_path.name
 
+    serve_path, extra_headers = await pdf_to_serve(str(absolute_path), media_type, original)
     return FileResponse(
-        path=str(absolute_path),
+        path=serve_path,
         media_type=media_type,
-        headers={"Content-Disposition": _build_content_disposition(disposition, filename)}
+        headers={"Content-Disposition": _build_content_disposition(disposition, filename), **extra_headers}
     )

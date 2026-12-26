@@ -19,6 +19,7 @@ pydantic-settings
 dnspython
 openpyxl
 reportlab
+pypdf==7.4.2
 celery[redis]
 redis
 
