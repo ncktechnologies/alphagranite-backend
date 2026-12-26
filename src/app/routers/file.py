@@ -9,8 +9,10 @@ from urllib.parse import quote
 from src.app.database.user import User
 from src.app.database.file import File as FileModel
 from src.app.service.file import FileService
+from src.app.service.pdf_clean_copy import pdf_to_serve
 from src.app.utils.config import get_db, get_settings
 from src.app.utils.helpers import success_response, call_service
+from src.app.utils.upload_limits import ensure_upload_within_limit
 from src.app.middleware.jwt_auth import JWTBearer, get_current_user
 import pwd, grp, os
 
@@ -85,22 +87,7 @@ async def upload_file(
 ):
     """Upload a file and get its metadata including a URL to access it"""
     # Check file size
-    file_size = 0
-    chunk_size = 1024 * 1024  # 1MB chunks for checking
-    
-    while True:
-        chunk = await file.read(chunk_size)
-        if not chunk:
-            break
-        file_size += len(chunk)
-        
-        if file_size > settings.MAX_UPLOAD_SIZE:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail=f"File too large. Maximum size is {settings.MAX_UPLOAD_SIZE} bytes"
-            )
-    
-    await file.seek(0)
+    await ensure_upload_within_limit(file, settings.MAX_UPLOAD_SIZE)
     
     # Check file extension
     if file.filename:
@@ -233,6 +220,7 @@ async def get_all_files(
 @router.get("/{file_id}/view")
 async def view_file(
     file_id: int,
+    original: bool = Query(False, description="true = the stored file exactly as uploaded (PDFs are otherwise served with stacked image strips merged)"),
     db: AsyncSession = Depends(get_db)
 ):
     """Stream a file for in-browser rendering where supported (e.g., PDF)."""
@@ -263,8 +251,9 @@ async def view_file(
     disposition = "inline" if media_type == "application/pdf" or media_type.startswith("image/") else "attachment"
     filename = db_file.name or os.path.basename(absolute_path)
 
+    serve_path, extra_headers = await pdf_to_serve(absolute_path, media_type, original)
     return FileResponse(
-        path=absolute_path,
+        path=serve_path,
         media_type=media_type,
-        headers={"Content-Disposition": _build_content_disposition(disposition, filename)}
+        headers={"Content-Disposition": _build_content_disposition(disposition, filename), **extra_headers}
     )
