@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
+from src.app.service import report_drill
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database.shop_cut_plan import ShopCutPlan
 from src.app.database.work_station import WorkStation
@@ -1208,6 +1209,7 @@ async def get_fabs(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(100, ge=1, le=1000, description="Number of records to return"),
     job_id: Optional[int] = Query(None, description="Filter by job ID"),
+    drill: Optional[str] = Query(None, description="Only the FABs behind a report figure: a drill key from a report's `drills`"),
     fab_type: Optional[str] = Query(None, description="Filter by fab type"),
     sales_person_id: Optional[int] = Query(None, description="Filter by sales person ID"),
     templater_id: Optional[int] = Query(None, description="Filter by templater/technician ID"),
@@ -1270,6 +1272,13 @@ async def get_fabs(
 
     if current_stage == "cut_list":
         await _transition_completed_cutlist_fabs_to_shop(db, current_user.id)
+
+    if isinstance(drill, str):
+        # Joined to the installer condition, which the list, the count and the totals below all apply.
+        behind_figure = await report_drill.fabs_behind(db, drill, current_user)
+        installer_assignment_filter = (
+            behind_figure if installer_assignment_filter is None else and_(behind_figure, installer_assignment_filter)
+        )
 
     # Step 1: Apply templating filters to get FAB IDs
     templating_fab_ids = await _apply_templating_filters(

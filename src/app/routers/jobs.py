@@ -27,6 +27,7 @@ from src.app.interface.business_schemas import (
 from src.app.service import job_crud
 from src.app.service.file import FileService
 from src.app.service.pdf_clean_copy import pdf_to_serve
+from src.app.service import report_drill
 from src.app.utils.config import get_settings
 from src.app.utils.helpers import call_service
 from src.app.utils.permissions import PermissionChecker
@@ -147,6 +148,7 @@ async def create_job(
 async def get_jobs(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
     limit: int = Query(100, ge=1, le=1000, description="Number of records to return"),
+    drill: Optional[str] = Query(None, description="Only the jobs behind a report figure: a drill key from a report's `drills`"),
     account_id: Optional[int] = Query(None, description="Filter by account ID"),
     status_id: Optional[int] = Query(None, description="Filter by status ID"),
     priority: Optional[str] = Query(None, description="Filter by priority"),
@@ -160,6 +162,7 @@ async def get_jobs(
     current_user: User = Depends(PermissionChecker("jobs", "read"))
 ):
     """Get list of jobs with optional filtering and pagination metadata"""
+    drill_job_ids = await report_drill.jobs_behind(db, drill, current_user) if drill else None
     jobs, total = await job_crud.get_jobs(
         db,
         skip,
@@ -170,6 +173,7 @@ async def get_jobs(
         need_to_invoice,
         search,
         is_invoiced,
+        job_ids=drill_job_ids,
         account_name=account_name,
         sales_person_id=sales_person_id,
     )
@@ -211,6 +215,7 @@ async def get_jobs(
     
     project_value_total = await job_crud.get_jobs_project_value_total(
         db,
+        job_ids=drill_job_ids,
         account_id=account_id,
         status_id=status_id,
         priority=priority,
