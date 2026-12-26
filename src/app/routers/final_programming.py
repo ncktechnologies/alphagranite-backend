@@ -8,6 +8,7 @@ from src.app.database import get_db
 from src.app.database.fab import Fab
 from src.app.database.fab_notes import FabNotes
 from src.app.database.final_programming import FinalProgrammingSession, FinalProgrammingSessionNote
+from src.app.service import audit
 from src.app.service.user_names import user_names_by_id
 from src.app.database.user import User
 from src.app.interface.generated_schemas import FinalProgramming
@@ -464,6 +465,9 @@ async def schedule_shop_date(
             detail=f"FAB with ID {fab_id} not found"
         )
     
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "shop_date_schedule", f"Shop date scheduled for FAB {fab.id} from Final Programming"
+    )
     # Update shop date and related fields
     fab.shop_date_schedule = schedule_data.shop_date_schedule
     fab.updated_at = app_now()
@@ -510,6 +514,7 @@ async def schedule_shop_date(
     )
     db.add(fab_note)
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     
@@ -545,6 +550,10 @@ async def complete_final_programming(
             detail=f"FAB with ID {fab_id} not found"
         )
     
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "final_programming_complete",
+        f"Final programming {'completed' if completion_data.final_programming_complete else 'updated'} for FAB {fab.id}",
+    )
     # Mark as complete
     fab.final_programming_complete = completion_data.final_programming_complete
 
@@ -588,6 +597,7 @@ async def complete_final_programming(
     )
     db.add(fab_note)
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     

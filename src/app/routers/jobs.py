@@ -25,7 +25,7 @@ from src.app.utils.helpers import app_now
 from src.app.interface.business_schemas import (
     JobCreate, JobUpdate, JobResponse,
 )
-from src.app.service import job_crud
+from src.app.service import audit, job_crud
 from src.app.service.file import FileService
 from src.app.service.pdf_clean_copy import pdf_to_serve
 from src.app.utils.config import get_settings
@@ -122,7 +122,7 @@ async def create_job(
                     detail="A job with this number already exists. Please use a unique number."
                 )
         
-        job = await job_crud.create_job(db, job_data, current_user.id)
+        job = await job_crud.create_job(db, job_data, current_user.id, actor=await audit.actor_or_unknown(db, current_user))
         return job
     
     except HTTPException:
@@ -378,7 +378,7 @@ async def update_job(
     current_user: User = Depends(get_current_user)
 ):
     """Update a job"""
-    job = await job_crud.update_job(db, job_id, job_data, current_user.id)
+    job = await job_crud.update_job(db, job_id, job_data, current_user.id, actor=await audit.actor_or_unknown(db, current_user))
     return job
 
 
@@ -389,7 +389,7 @@ async def delete_job(
     current_user: User = Depends(get_current_user)
 ):
     """Delete a job (soft delete by setting status to deleted)"""
-    await job_crud.delete_job(db, job_id, current_user.id)
+    await job_crud.delete_job(db, job_id, current_user.id, actor=await audit.actor_or_unknown(db, current_user))
     return None
 
 
@@ -909,7 +909,9 @@ async def toggle_need_to_invoice(
     """Toggle the need_to_invoice flag for a job with optional note"""
     from src.app.service.job_crud import toggle_job_invoice_flag
     
-    result = await toggle_job_invoice_flag(db, job_id, current_user.id, invoice_data.note)
+    result = await toggle_job_invoice_flag(
+        db, job_id, current_user.id, invoice_data.note, actor=await audit.actor_or_unknown(db, current_user)
+    )
     
     return {
         "success": True,
@@ -930,7 +932,7 @@ async def mark_job_invoiced(
 ):
     """Mark job as invoiced and store the invoiced date"""
     from src.app.service.job_crud import mark_job_invoiced as svc
-    result = await svc(db, job_id, current_user.id, data.invoiced_at)
+    result = await svc(db, job_id, current_user.id, data.invoiced_at, actor=await audit.actor_or_unknown(db, current_user))
     return success_response(result, "Job marked as invoiced")
 
 

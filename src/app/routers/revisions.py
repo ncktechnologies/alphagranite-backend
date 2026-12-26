@@ -4,6 +4,7 @@ from sqlalchemy.future import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import APIRouter, Depends, HTTPException
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.user import User
@@ -64,6 +65,7 @@ async def create_revision(
             created_at=app_now()
         )
 
+        changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab)
         # Update fab stage
         await assert_no_running_timers_for_stage_move(db, fab, "revision")
         fab.current_stage = "revision"
@@ -71,6 +73,8 @@ async def create_revision(
         fab.updated_by = current_user.id
 
         db.add(revision)
+        changes.created(revision, "revision_create", f"Revision requested for FAB {fab.id}")
+        await changes.save()
         await db.commit()
         await db.refresh(revision)
 
@@ -114,6 +118,12 @@ async def update_revision(
     
     if not revision:
         raise error_response("Revision not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=revision.fab_id).watch(
+        revision,
+        "revision_complete" if update_data.is_completed else "revision_update",
+        f"Revision completed for FAB {revision.fab_id}" if update_data.is_completed
+        else f"Revision changed for FAB {revision.fab_id}",
+    )
     
     # Update fields
     update_dict = update_data.model_dump(exclude_unset=True)
@@ -142,6 +152,7 @@ async def update_revision(
     if update_data.is_completed:
         fab_result = await db.execute(select(Fab).where(Fab.id == revision.fab_id))
         fab = fab_result.scalar_one_or_none()
+        changes.watch(fab)
         
         if fab:
             await assert_no_running_timers_for_stage_move(db, fab, "sales_ct")
@@ -150,6 +161,7 @@ async def update_revision(
             fab.updated_at = app_now()
             fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(revision)
 

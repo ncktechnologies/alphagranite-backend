@@ -24,6 +24,7 @@ from src.app.interface.business_schemas import (
 )
 from src.app.interface.response_wrappers import SuccessResponse
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service import audit
 from src.app.service.background import send_notification
 from src.app.service.file import FileService
 from src.app.service.notifications import notify_fab_event
@@ -154,6 +155,9 @@ async def create_shop_revision(
     )
 
     db.add(revision)
+    await audit.ChangeLog(db, current_user, fab_id=fab.id).created(
+        revision, "shop_revision_create", f"Shop revision requested for FAB {fab.id}"
+    ).save()
     await db.commit()
     await db.refresh(revision)
     await notify_fab_event(revision.fab_id, "shop_revision_requested", current_user.id)
@@ -392,6 +396,9 @@ async def complete_shop_revision(
     revision = result.scalar_one_or_none()
     if not revision:
         raise error_response("Shop revision not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=revision.fab_id).watch(
+        revision, "shop_revision_complete", f"Shop revision completed for FAB {revision.fab_id}"
+    )
 
     now = app_now()
     if revision_data and revision_data.revision_note:
@@ -414,6 +421,7 @@ async def complete_shop_revision(
     revision.updated_by = current_user.id
 
     db.add(revision)
+    await changes.save()
     await db.commit()
     await db.refresh(revision)
     await notify_fab_event(revision.fab_id, "shop_revision_completed", current_user.id)

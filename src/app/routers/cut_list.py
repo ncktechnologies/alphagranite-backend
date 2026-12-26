@@ -4,6 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from datetime import datetime
 from typing import Optional
 
+from src.app.service import audit
 from src.app.service.stage_guard import assert_no_running_timers_for_stage_move
 from src.app.database import get_db
 from src.app.database.fab import Fab
@@ -92,6 +93,9 @@ async def schedule_shop_date(
                 detail=f"FAB with ID {fab_id} not found"
             )
 
+        changes = audit.ChangeLog(db, current_user).watch(
+            fab, "shop_date_schedule", f"Shop date scheduled for FAB {fab.id}"
+        )
         # Normalize timezone-aware datetimes -> naive
         fab.shop_date_schedule = _to_naive_dt(schedule_data.shop_date_schedule)
         fab.updated_at = app_now()
@@ -150,6 +154,7 @@ async def schedule_shop_date(
         )
         db.add(fab_note)
 
+        await changes.save()
         await db.commit()
         await db.refresh(fab)
 
@@ -197,6 +202,9 @@ async def update_cut_list(
                 detail=f"FAB with ID {fab_id} not found"
             )
         
+        changes = audit.ChangeLog(db, current_user).watch(
+            fab, "cut_list_update", f"Cut list updated for FAB {fab.id}"
+        )
         # Update fields if provided
         if update_data.slab_smith_used is not None:
             fab.slab_smith_used = update_data.slab_smith_used
@@ -229,6 +237,7 @@ async def update_cut_list(
             )
             db.add(fab_note)
         
+        await changes.save()
         await db.commit()
         await db.refresh(fab)
         

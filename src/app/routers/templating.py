@@ -25,6 +25,7 @@ from src.app.middleware.jwt_auth import get_current_user
 from src.app.interface.response_wrappers import SuccessResponse
 from src.app.utils.helpers import error_response, success_response, app_now, to_app_tz
 from src.app.database.fab_notes import FabNotes
+from src.app.service import audit
 
 router = APIRouter()
 
@@ -143,6 +144,9 @@ async def schedule_templating(
     # If templating exists and is already scheduled, return error
     if existing_templating and existing_templating.is_templating_schedule:
         raise error_response("Templating already scheduled for this fab", 400)
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab).watch(
+        existing_templating, "templating_reschedule", f"Templating scheduled again for FAB {fab.id}"
+    )
 
     # Strip timezone info from datetime fields
     schedule_start = _to_date(templating_data.schedule_start_date)
@@ -182,6 +186,7 @@ async def schedule_templating(
             updated_by=None
         )
         db.add(templating)
+        changes.created(templating, "templating_schedule", f"Templating scheduled for FAB {fab.id}")
     
     # Update fab: move to templating stage and set next stage to pre_draft_review
     await assert_no_running_timers_for_stage_move(db, fab, "templating")
@@ -196,6 +201,7 @@ async def schedule_templating(
     
     # After creating/updating templating, keep Fab in sync
     await _sync_fab_total_sqft(db, templating.fab_id, templating_data.total_sqft, current_user.id)
+    await changes.save()
     await db.commit()
     await db.refresh(templating)
     
@@ -243,6 +249,9 @@ async def unschedule_templating(
     
     if not templating:
         raise error_response("Templating not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=templating.fab_id).watch(
+        templating, "templating_unschedule", f"Templating unscheduled for FAB {templating.fab_id}"
+    )
     
     # Update templating to unscheduled
     templating.is_templating_schedule = False
@@ -252,11 +261,13 @@ async def unschedule_templating(
     # Reset fab stage - keep it at templating with next_stage as pre_draft_review
     fab_result = await db.execute(select(Fab).where(Fab.id == templating.fab_id))
     fab = fab_result.scalar_one_or_none()
+    changes.watch(fab)
     if fab and fab.current_stage == "templating":
         fab.next_stage = "pre_draft_review"
         fab.updated_at = app_now()
         fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     
     return success_response(None, "Templating unscheduled successfully")
@@ -276,6 +287,9 @@ async def update_templating(
 
     if not templating:
         raise error_response("Templating not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=templating.fab_id).watch(
+        templating, "templating_update", f"Templating changed for FAB {templating.fab_id}"
+    )
 
     # IMPORTANT: ignore keys explicitly sent as null
     update_dict = update_data.model_dump(exclude_unset=True, exclude_none=True)
@@ -297,6 +311,7 @@ async def update_templating(
 
     fab_result = await db.execute(select(Fab).where(Fab.id == templating.fab_id))
     fab = fab_result.scalar_one_or_none()
+    changes.watch(fab)
     if update_dict.get("is_completed") is True:
         await assert_no_running_timers_for_stage_move(db, fab, _templating_completion_stage(fab))
         _mark_templating_complete(templating, fab, current_user.id)
@@ -313,6 +328,7 @@ async def update_templating(
 
     await _sync_fab_total_sqft(db, templating.fab_id, update_data.total_sqft, current_user.id)
 
+    await changes.save()
     await db.commit()
     await db.refresh(templating)
 
@@ -362,10 +378,14 @@ async def update_templating_review_checklist(
     if not templating:
         raise error_response("Templating not found", 404)
 
+    changes = audit.ChangeLog(db, current_user, fab_id=templating.fab_id).watch(
+        templating, "templating_review_checklist", f"Templating review checklist changed for FAB {templating.fab_id}"
+    )
     templating.review_checklist = checklist_data.review_checklist
     templating.updated_at = app_now()
     templating.updated_by = current_user.id
 
+    await changes.save()
     await db.commit()
     await db.refresh(templating)
 
@@ -429,6 +449,9 @@ async def complete_templating(
     fab = fab_result.scalar_one_or_none()
     if not fab:
         raise error_response("Associated FAB not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab).watch(
+        templating, "templating_complete", f"Templating completed for FAB {fab.id}"
+    )
     
     # Update templating record
     if request_data.actual_sqft:
@@ -445,6 +468,7 @@ async def complete_templating(
     await assert_no_running_timers_for_stage_move(db, fab, _templating_completion_stage(fab))
     _mark_templating_complete(templating, fab, current_user.id)
 
+    await changes.save()
     await db.commit()
     await db.refresh(templating)
     await db.refresh(fab)
@@ -505,6 +529,9 @@ async def mark_templating_received(
     
     if not fab:
         raise error_response("Associated fab not found", 404)
+    changes = audit.ChangeLog(db, current_user, fab_id=fab.id).watch(fab).watch(
+        templating, "templating_received", f"Template received for FAB {fab.id}"
+    )
     
     # Update templating status to received
     templating.status_id = 2
@@ -527,6 +554,7 @@ async def mark_templating_received(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     
     return success_response(None, "Templating marked as received and moved to pre-draft review")
@@ -642,6 +670,9 @@ async def update_template_review(
     if not fab:
         return error_response("FAB not found", 404)
     
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "templating_review", f"Template review updated for FAB {fab.id}"
+    )
     # Update FAB template received status
     fab.template_received = review_data.template_received
     if review_data.total_sqft is not None:
@@ -660,6 +691,7 @@ async def update_template_review(
         )
         db.add(fab_note)
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     
@@ -687,6 +719,9 @@ async def mark_template_review_complete(
     if not fab:
         return error_response("FAB not found", 404)
     
+    changes = audit.ChangeLog(db, current_user).watch(
+        fab, "templating_review_complete", f"Template review completion changed for FAB {fab.id}"
+    )
     # Update template review complete status
     fab.template_review_complete = review_data.template_review_complete
     if review_data.total_sqft is not None:
@@ -694,6 +729,7 @@ async def mark_template_review_complete(
     fab.updated_at = app_now()
     fab.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(fab)
     
@@ -731,6 +767,9 @@ async def update_templating_work(
     if templating.technician_id != current_user.id:
         return error_response("You are not assigned to this templating task", 403)
     
+    changes = audit.ChangeLog(db, current_user, fab_id=templating.fab_id).watch(
+        templating, "templating_work_update", f"Templating work updated for FAB {templating.fab_id}"
+    )
     # Update templating fields
     templating.is_completed = work_data.is_completed
     if work_data.actual_start_date is not None:
@@ -747,6 +786,7 @@ async def update_templating_work(
     templating.updated_at = app_now()
     templating.updated_by = current_user.id
     
+    await changes.save()
     await db.commit()
     await db.refresh(templating)
     
