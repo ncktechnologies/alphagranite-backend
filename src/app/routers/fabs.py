@@ -2063,6 +2063,12 @@ async def get_fabs_with_shop_est_completion(
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
+    sort_by: Optional[str] = Query(None, description=_WIDGET_SORT_BY_HELP),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -2082,13 +2088,6 @@ async def get_fabs_with_shop_est_completion(
         date_filter if current_stage == "templating" else None
     )
 
-    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
-        return {
-            "success": True,
-            "message": "FABs retrieved successfully",
-            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
-        }
-
     # Step 2: Build latest templating subquery
     latest_templating = (
         select(Templating)
@@ -2097,6 +2096,20 @@ async def get_fabs_with_shop_est_completion(
         .limit(1)
         .lateral("latest_templating")
     )
+
+    # Check the sort and export options before touching the list.
+    options = _fab_widget_options(
+        "install_to_schedule", sort_by, sort_dir, export_format, scope, columns, headers, latest_templating
+    )
+
+    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
+        if options.export:
+            return _empty_fab_widget_export(options)
+        return {
+            "success": True,
+            "message": "FABs retrieved successfully",
+            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
+        }
 
     # Step 3: Build main query
     search_filter = None
@@ -2153,69 +2166,29 @@ async def get_fabs_with_shop_est_completion(
 
     # Step 4: Apply pagination and ordering
     # Keep FABs with shop_est_completion_date first (oldest to newest), then undated FABs.
-    query = query.offset(skip).limit(limit).order_by(
-        sa.case((Fab.shop_est_completion_date.is_(None), 1), else_=0),
-        Fab.shop_est_completion_date.asc().nullslast(),
-        Fab.updated_at.asc().nullsfirst(),
-        Fab.created_at.asc(),
-    )
+    def dated_first(ordered_query, page_skip, page_limit):
+        return ordered_query.offset(page_skip).limit(page_limit).order_by(
+            sa.case((Fab.shop_est_completion_date.is_(None), 1), else_=0),
+            Fab.shop_est_completion_date.asc().nullslast(),
+            Fab.updated_at.asc().nullsfirst(),
+            Fab.created_at.asc(),
+        )
+
+    if options.export == "all":
+        return await _export_all_fab_widget(
+            db, query, options, dated_first, latest_templating, _hydrate_install_to_schedule_rows
+        )
+
+    query = _page_fab_widget(query, options, skip, limit, dated_first)
 
     result = await db.execute(query)
     rows = result.all()
 
-    # Step 5: Convert rows to dictionaries
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    # Steps 5-6.2: Convert rows to dictionaries and batch load their related data, plans and install details
+    fabs = await _hydrate_install_to_schedule_rows(db, rows)
 
-    # Step 6: Batch load related data
-    await _batch_load_fab_related_data(db, fabs)
-
-    # Step 6.1: Batch load plans and attach per FAB
-    fab_ids = [f["id"] for f in fabs]
-    plans_map = await get_plans_map_for_fabs(db, fab_ids)
-    for f in fabs:
-        plans = plans_map.get(f["id"], [])
-        f["plans"] = plans
-
-        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
-        f["estimated_completion_date"] = estimated_completion_date
-        f["percentage_completion"] = percentage_completion
-        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
-            f.get("shop_est_completion_date"),
-            plans,
-            f.get("shop_est_completion_cleared_at"),
-        )
-        f["shop_current_stage"] = _get_shop_current_stage(plans)
-
-    # Step 6.2: Batch load install scheduling and attach per FAB
-    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
-    for f in fabs:
-        install_details = install_scheduling_map.get(f["id"])
-        if install_details is not None:
-            # Ensure JSON-safe payload in this endpoint response.
-            f["install_details"] = jsonable_encoder(install_details)
-        else:
-            # Provide a default object so install_details is never null.
-            f["install_details"] = {
-                "id": None,
-                "fab_id": f["id"],
-                "installer_id": None,
-                "installer_name": None,
-                "extra_crew_1_id": None,
-                "extra_crew_1_name": None,
-                "extra_crew_2_id": None,
-                "extra_crew_2_name": None,
-                "extra_crew_3_id": None,
-                "extra_crew_3_name": None,
-                "scheduled_install_date": None,
-                "scheduled_end_date": None,
-                "actual_install_date": None,
-                "total_sqft": str(f.get("total_sqft")) if f.get("total_sqft") is not None else None,
-                "is_completed": False,
-                "status_id": f.get("status_id"),
-                "created_at": None,
-                "updated_at": None,
-                "updated_by": None,
-            }
+    if options.export == "page":
+        return _fab_widget_page_export(options, fabs)
 
     # Step 6.3: Group fabs by month → day using estimated_completion_date
     def _build_completion_date_groups(fab_list: list) -> list:
@@ -4833,6 +4806,43 @@ async def _hydrate_shop_widget_rows(db: AsyncSession, rows) -> List[dict]:
             f.get("shop_est_completion_cleared_at"),
         )
         f["shop_current_stage"] = _get_shop_current_stage(plans)
+    return fabs
+
+
+async def _hydrate_install_to_schedule_rows(db: AsyncSession, rows) -> List[dict]:
+    """Install to Schedule rows: the shop widget fields plus each FAB's install details."""
+    fabs = await _hydrate_shop_widget_rows(db, rows)
+    fab_ids = [f["id"] for f in fabs]
+
+    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
+    for f in fabs:
+        install_details = install_scheduling_map.get(f["id"])
+        if install_details is not None:
+            # Ensure JSON-safe payload in this endpoint response.
+            f["install_details"] = jsonable_encoder(install_details)
+        else:
+            # Provide a default object so install_details is never null.
+            f["install_details"] = {
+                "id": None,
+                "fab_id": f["id"],
+                "installer_id": None,
+                "installer_name": None,
+                "extra_crew_1_id": None,
+                "extra_crew_1_name": None,
+                "extra_crew_2_id": None,
+                "extra_crew_2_name": None,
+                "extra_crew_3_id": None,
+                "extra_crew_3_name": None,
+                "scheduled_install_date": None,
+                "scheduled_end_date": None,
+                "actual_install_date": None,
+                "total_sqft": str(f.get("total_sqft")) if f.get("total_sqft") is not None else None,
+                "is_completed": False,
+                "status_id": f.get("status_id"),
+                "created_at": None,
+                "updated_at": None,
+                "updated_by": None,
+            }
     return fabs
 
 

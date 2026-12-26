@@ -22,7 +22,7 @@ from src.app.database.business_job import BusinessJob
 from src.app.database.fab import Fab
 from src.app.database.status import Status
 from src.app.database.user import User
-from src.app.interface.generated_schemas import CNCDrafting, CNCDraftingSession
+from src.app.interface.generated_schemas import CNCDrafting, CNCDraftingSession, InstallScheduling
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import fabs
 from tests.test_fab_list_export_postgres import DATABASE_URL, _create_tables
@@ -52,6 +52,26 @@ def in_cnc_widget(fab_id: int) -> bool:
     return bool(_cnc_linft(fab_id)) and fab_id % 17 != 0 and not _cnc_completed(fab_id)
 
 
+def _fab_type(fab_id: int) -> str:
+    if fab_id % 13 == 0:
+        return "PUNCHOUT-AG"
+    return "standard" if fab_id % 3 else "Resurface"
+
+
+def _shop_est_date(fab_id: int):
+    return None if fab_id % 4 == 0 else NOW + timedelta(days=fab_id % 23)
+
+
+def _revenue(fab_id: int):
+    return None if fab_id % 6 == 0 else float(fab_id * 3)
+
+
+def in_install_to_schedule(fab_id: int) -> bool:
+    """Not yet on an installer's calendar, and the shop has a date for it (punch-outs need none)."""
+    listed = _shop_est_date(fab_id) is not None or _fab_type(fab_id) == "PUNCHOUT-AG"
+    return listed and fab_id % 17 != 0 and fab_id % 9 != 0
+
+
 @pytest_asyncio.fixture
 async def api():
     engine = create_async_engine(DATABASE_URL)
@@ -77,10 +97,11 @@ async def api():
         ])
         await conn.execute(Fab.__table__.insert(), [
             {
-                "id": fab_id, "job_id": (fab_id % 40) + 1, "fab_type": "standard" if fab_id % 3 else "Resurface",
+                "id": fab_id, "job_id": (fab_id % 40) + 1, "fab_type": _fab_type(fab_id),
                 "sales_person_id": ANNA if fab_id % 2 else BEN, "stone_type_id": 1, "stone_color_id": 1,
                 "stone_thickness_id": 1, "edge_id": 1, "total_sqft": float((fab_id * 37) % 211),
-                "cnc_linft": _cnc_linft(fab_id),
+                "cnc_linft": _cnc_linft(fab_id), "shop_est_completion_date": _shop_est_date(fab_id),
+                "revenue": _revenue(fab_id),
                 "status_id": ON_HOLD if fab_id % 50 == 1 else ACTIVE,
                 "current_stage": "install_completion" if fab_id % 17 == 0 else "cut_list", "created_by": ANNA,
                 # Many FABs share a timestamp, so the widget's own order has ties.
@@ -94,6 +115,13 @@ async def api():
              "scheduled_end_date": NOW, "status_id": ACTIVE, "total_sqft_required_to_draft": "10",
              "is_completed": _cnc_completed(fab_id), "created_at": NOW}
             for fab_id in FAB_IDS if fab_id % 5 == 0
+        ])
+        # Every 9th FAB is on an installer's calendar already; the next one has a schedule nobody is on yet.
+        await conn.execute(InstallScheduling.__table__.insert(), [
+            {"fab_id": fab_id, "installer_id": ANNA if fab_id % 9 == 0 else None,
+             "scheduled_install_date": NOW + timedelta(days=30) if fab_id % 9 == 0 else None,
+             "is_completed": False, "status_id": ACTIVE, "created_at": NOW}
+            for fab_id in FAB_IDS if fab_id % 9 in (0, 1)
         ])
         await conn.execute(CNCDraftingSession.__table__.insert(), [
             {"fab_id": fab_id, "drafter_id": ANNA, "status": "drafting" if fab_id % 16 else "paused",
@@ -242,3 +270,99 @@ async def test_cnc_refuses_an_unknown_sort_and_keeps_its_json_shape(api):
     assert body["success"] is True
     assert {"total", "page", "per_page", "data"} <= set(body["data"])
     assert len(body["data"]["data"]) == 5
+
+
+# ---- Install to Schedule ----
+
+ITS = "/api/v1/fabs/shop-est-completion"
+ITS_HEADINGS = ["ON HOLD", "Est Shop Date", "FAB TYPE", "FAB ID", "JOB NO", "FAB INFO", "TOTAL SQ FT", "REVENUE", "GP",
+                "Install Notes", "% COMPLETE", "SHOP STATUS"]
+ITS_ID = ITS_HEADINGS.index("FAB ID")
+
+
+@pytest.mark.parametrize("filters", [
+    {},
+    {"fab_type": "punchout"},
+    {"sales_person_id": BEN},
+    {"search": "21007", "type": "job_number"},
+    {"search": "Job 12", "type": "job_name"},
+    {"status_id": ON_HOLD},
+])
+async def test_install_to_schedule_export_has_every_fab_of_the_filtered_list(api, filters):
+    listed, total = await _pages(api, ITS, **filters)
+    rows = await _export(api, ITS, **filters)
+    assert rows[0] == ITS_HEADINGS
+    assert [row[ITS_ID] for row in rows[1:]] == [str(fab["id"]) for fab in listed]
+    assert len(listed) == total > 0
+    assert len({fab["id"] for fab in listed}) == total
+
+
+async def test_install_to_schedule_list_is_the_fabs_waiting_for_an_installer(api):
+    listed, total = await _pages(api, ITS)
+    expected = {fab_id for fab_id in FAB_IDS if in_install_to_schedule(fab_id)}
+    assert {fab["id"] for fab in listed} == expected
+    assert total == len(expected) > 500  # more than one export batch
+    response = await api.get(ITS, params={"format": "csv", "scope": "all"})
+    assert 'filename="install-to-schedule.csv"' in response.headers["content-disposition"]
+
+
+@pytest.mark.parametrize("sort", [
+    {"sort_by": "revenue", "sort_dir": "desc"},
+    {"sort_by": "gp", "sort_dir": "asc"},
+    {"sort_by": "total_sq_ft", "sort_dir": "desc"},
+    {"sort_by": "fab_type", "sort_dir": "asc"},
+    {"sort_by": "job_no", "sort_dir": "asc"},
+    {"sort_by": "on_hold_first"},
+])
+async def test_install_to_schedule_sort_covers_the_whole_list_and_the_export_follows_it(api, sort):
+    listed, total = await _pages(api, ITS, **sort)
+    assert len({fab["id"] for fab in listed}) == total == len(listed)
+    exported = [row[ITS_ID] for row in (await _export(api, ITS, **sort))[1:]]
+    assert exported == [str(fab["id"]) for fab in listed]
+
+
+async def test_install_to_schedule_sorted_values_run_across_pages(api):
+    listed, _ = await _pages(api, ITS, page_size=100, sort_by="revenue", sort_dir="desc")
+    values = [fab["revenue"] for fab in listed]
+    with_revenue = [value for value in values if value is not None]
+    assert with_revenue == sorted(with_revenue, reverse=True) and with_revenue[0] > with_revenue[-1]
+    assert values == with_revenue + [None] * (len(values) - len(with_revenue))  # FABs without revenue come last
+
+
+async def test_install_to_schedule_without_a_sort_keeps_dated_fabs_first(api):
+    listed, _ = await _pages(api, ITS, page_size=1000)
+    far = NOW + timedelta(days=9999)
+    keys = [
+        (_shop_est_date(fab["id"]) is None, _shop_est_date(fab["id"]) or far,
+         NOW + timedelta(hours=fab["id"] % 5), NOW + timedelta(hours=fab["id"] % 7), fab["id"])
+        for fab in listed
+    ]
+    assert keys == sorted(keys)  # oldest shop date first, undated last, as before; FAB id only breaks ties
+    assert keys[0][0] is False and keys[-1][0] is True
+
+
+async def test_install_to_schedule_export_cells_read_as_the_table_shows_them(api):
+    rows = {row[ITS_ID]: dict(zip(ITS_HEADINGS, row)) for row in (await _export(api, ITS))[1:]}
+    assert rows["2"] == {
+        "ON HOLD": "Active", "Est Shop Date": "Jan 07, 2026", "FAB TYPE": "STANDARD", "FAB ID": "2", "JOB NO": "21003",
+        "FAB INFO": rows["2"]["FAB INFO"], "TOTAL SQ FT": "74", "REVENUE": "6", "GP": "6",
+        "Install Notes": "No notes", "% COMPLETE": "0%", "SHOP STATUS": "-",
+    }
+    assert rows["2"]["FAB INFO"].startswith("Smith Homes - Job 3")
+    # FAB 6 has no revenue; FAB 52 is a punch-out the shop gave no date.
+    assert (rows["6"]["REVENUE"], rows["6"]["GP"]) == ("-", "-")
+    assert rows["52"]["FAB TYPE"] == "PUNCHOUT-AG" and rows["52"]["Est Shop Date"] == "-"
+    assert rows["101"]["ON HOLD"] == "On Hold"
+
+
+async def test_install_to_schedule_page_export_and_refusals(api):
+    params = {"skip": 25, "limit": 25, "sort_by": "fab_id", "sort_dir": "desc"}
+    page = (await api.get(ITS, params=params)).json()["data"]["data"]
+    response = await api.get(ITS, params={**params, "format": "csv", "columns": "fab_id,gp"})
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0] == ["FAB ID", "GP"]
+    assert [row[0] for row in rows[1:]] == [str(fab["id"]) for fab in page]
+    assert (await api.get(ITS, params={"sort_by": "nonsense"})).status_code == 400
+    body = (await api.get(ITS, params={"limit": 5})).json()
+    assert {"total", "page", "per_page", "data", "grouped_by_estimated_completion"} <= set(body["data"])
+    assert len(body["data"]["data"]) == 5 and body["data"]["data"][0]["install_details"] is not None
