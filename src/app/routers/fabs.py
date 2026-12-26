@@ -48,7 +48,7 @@ from src.app.utils.csv_export import (
     EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
     resolve_export_columns, stream_csv,
 )
-from src.app.service.fab_list_export import fab_export_list
+from src.app.service.fab_list_export import SHOP_CUT_SECTION_IDS, fab_export_list
 from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
 from src.app.utils.permissions import PermissionChecker
@@ -1245,7 +1245,7 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft, total_cut_lnft, shop_cut_date, pieces (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
     sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
@@ -4470,6 +4470,24 @@ def _latest_install_scheduled_date_expr():
         .scalar_subquery()
     )
 
+def _first_cut_plan_date_expr():
+    """Scheduled start of the FAB's first cut plan (SHOP CUT DATE SCHEDULED on Shop Planning).
+
+    The same pick as fab_list_export.first_cut_plan: lowest sequence, then earliest start, then id.
+    """
+    return (
+        select(ShopCutPlan.scheduled_start_date)
+        .where(ShopCutPlan.fab_id == Fab.id, ShopCutPlan.planning_section_id.in_(SHOP_CUT_SECTION_IDS))
+        .order_by(
+            ShopCutPlan.sequence.asc().nulls_last(),
+            ShopCutPlan.scheduled_start_date.asc().nulls_last(),
+            ShopCutPlan.id.asc(),
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 def _latest_install_end_date_expr():
     """End date of the FAB's latest install schedule (the INSTALL DATE Job Status shows)."""
     return (
@@ -4577,6 +4595,11 @@ FAB_SORT_COLUMNS = {
         for name in ("wj_linft", "wj_miter_lnft", "edging_linft", "cnc_linft", "miter_linft",
                      "saw_cut_lnft", "saw_miter_lnft")
     },
+    # Shop Planning: TOTAL CUT LN FT (see _add_total_cut_lnft) and the first cut plan's date.
+    "total_cut_lnft": SortColumn(func.coalesce(Fab.saw_cut_lnft, 0) + func.coalesce(Fab.wj_linft, 0)),
+    "shop_cut_date": SortColumn(_first_cut_plan_date_expr()),
+    # Shop tables show a FAB without a piece count as 0.
+    "pieces": SortColumn(func.coalesce(Fab.no_of_pieces, 0)),
 }
 
 

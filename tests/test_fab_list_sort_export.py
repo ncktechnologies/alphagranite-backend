@@ -494,3 +494,63 @@ def test_cut_list_measurements_sort_with_a_missing_value_as_zero():
     gp_sql = _paged("gp", "asc")
     assert "ORDER BY CASE WHEN (fabs.revenue IS NULL AND fabs.cost_of_stone IS NULL) THEN fabs.gp ELSE coalesce(fabs.revenue" in gp_sql
     assert "ASC NULLS LAST, fabs.id ASC" in gp_sql
+
+
+# ---------- Shop Planning ----------
+# Cell-for-cell equality with the web table is proved in tests/test_shop_planning_export_postgres.py.
+
+def _plan(plan_id, section, sequence, start):
+    return {"id": plan_id, "planning_section_id": section, "sequence": sequence, "scheduled_start_date": start}
+
+
+@pytest.mark.parametrize("plans, expected", [
+    ([], None),
+    (None, None),
+    ([_plan(1, 3, 1, "2026-01-05T08:00:00")], None),                                              # no cut plan
+    ([_plan(1, 3, 1, "2026-01-05T08:00:00"), _plan(2, 8, 2, None)], 2),                            # waterjet only
+    ([_plan(1, 8, 2, "2026-01-05T08:00:00"), _plan(2, 7, 1, "2026-01-09T08:00:00")], 2),          # lowest sequence
+    ([_plan(1, 7, 1, "2026-01-09T08:00:00"), _plan(2, 8, 1, "2026-01-05T08:00:00")], 2),          # then earliest start
+    ([_plan(1, 7, 1, None), _plan(2, 8, 1, "2026-01-05T08:00:00")], 2),                            # unscheduled last
+    ([_plan(5, 7, 1, "2026-01-05T08:00:00"), _plan(4, 8, 1, "2026-01-05T08:00:00")], 4),          # then plan id
+    ([_plan(1, 7, None, "2026-01-05T08:00:00"), _plan(2, 8, 9, "2026-01-09T08:00:00")], 2),       # no sequence last
+])
+def test_first_cut_plan_is_picked_as_the_web_picks_it(plans, expected):
+    plan = export.first_cut_plan(plans)
+    assert (plan or {}).get("id") == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, "0.00"), (0, "0.00"), ("", "0.00"), (7, "7.00"), (0.125, "0.13"), (2.675, "2.67"), (1234.5, "1234.50"),
+    (-0.125, "-0.13"), (99.999, "100.00"),
+])
+def test_two_decimals_round_as_the_browser_does(value, expected):
+    assert export._fixed2(value) == expected
+
+
+def test_shop_planning_columns_read_as_the_table_shows_them():
+    row = {**FAB, "shop_est_completion_date": None, "needs_shop_est_date": True, "shop_date_schedule": "2026-01-12T23:00:00-06:00",
+           "plans": [_plan(1, 3, 1, "2026-01-05T08:00:00"), _plan(2, 7, 2, "2026-01-08T23:59:00-06:00")],
+           "wj_linft": 0.125, "saw_cut_lnft": None, "total_cut_lnft": 0.125, "percentage_completion": 44.333,
+           "no_of_pieces": None, "fab_notes": [{"stage": "shop", "note": "Check seams", "created_by_name": None}]}
+    cells, skipped = _cells(
+        "shop_planning",
+        "shop_est_completion_date,shop_cut_date_scheduled,shop_office_date_scheduled,fab_id,job_no,fab_info,total_sq_ft,"
+        "wl_ln_ft,sl_ln_ft,total_cut_ln_ft,percent_complete,fab_type,pieces,shop_fab_notes",
+        row,
+    )
+    assert skipped == []
+    assert cells == [
+        "Date needed", "01/08/2026", "01/12/2026", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Kitchen - Quartz - Calacatta - 3cm - Eased",
+        "42.00", "0.13", "0.00", "0.13", "44.33%", "STANDARD", "0", "Check seams (by Unknown)",
+    ]
+    blank, _ = _cells("shop_planning", "shop_est_completion_date,shop_cut_date_scheduled,shop_office_date_scheduled,job_no,fab_info,fab_type,shop_fab_notes", {"id": 1})
+    assert blank == ["-", "-", "-", "N/A", "N/A", "N/A", "No notes"]
+
+
+def test_shop_planning_sort_keys_compile():
+    cut_date = _paged("shop_cut_date", "asc")
+    assert "shop_cut_plans.planning_section_id IN" in cut_date
+    assert "ORDER BY shop_cut_plans.sequence ASC NULLS LAST, shop_cut_plans.scheduled_start_date ASC NULLS LAST, shop_cut_plans.id ASC" in cut_date
+    assert "coalesce(fabs.saw_cut_lnft, %(coalesce_1)s) + coalesce(fabs.wj_linft, %(coalesce_2)s) DESC NULLS LAST" in _paged("total_cut_lnft", "desc")
+    assert "coalesce(fabs.no_of_pieces" in _paged("pieces", "asc")

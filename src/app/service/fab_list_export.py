@@ -560,6 +560,106 @@ FAB_EXPORT_LISTS["cut_list"] = FabExportList(
 )
 
 
+# ---- Shop Planning (web: pages/shop/components/table.tsx; rows in src/lib/shop-planning-rows.ts) ----
+# tests/test_shop_planning_export_postgres.py runs the web's own row code against this export.
+
+# The two cut activities, CUT - SAW and CUT - WJ: the same planning section ids the web
+# uses to pick a FAB's first cut plan (CUT_PLAN_SECTION_IDS in firstCutPlan.ts).
+SHOP_CUT_SECTION_IDS = (7, 8)
+
+
+def first_cut_plan(plans: Any) -> Optional[Mapping[str, Any]]:
+    """The FAB's first cut plan: lowest sequence, then earliest scheduled start, then plan id."""
+    cut_plans = [
+        plan for plan in (plans if isinstance(plans, list) else [])
+        if isinstance(plan, Mapping) and plan.get("planning_section_id") in SHOP_CUT_SECTION_IDS
+    ]
+    if not cut_plans:
+        return None
+    return min(cut_plans, key=lambda plan: (
+        plan.get("sequence") if plan.get("sequence") is not None else float("inf"),
+        _text(plan.get("scheduled_start_date")) or "\uffff",
+        plan.get("id") or 0,
+    ))
+
+
+def _fixed2(value: Any) -> str:
+    """A number to two decimals, half rounding away from zero on its exact value (JavaScript's toFixed)."""
+    try:
+        number = float(value or 0)
+    except (TypeError, ValueError):
+        number = 0.0
+    return f"{Decimal(number).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP):f}"
+
+
+def _us_date(value: Any) -> str:
+    return display_date(value, "%m/%d/%Y")
+
+
+def _shop_cut_date(row: FabRow) -> str:
+    plan = first_cut_plan(row.get("plans")) or {}
+    return _us_date(plan.get("scheduled_start_date") or plan.get("scheduled_start")) or "-"
+
+
+def _shop_planning_fab_info(row: FabRow) -> str:
+    parts = [
+        row.get("account_name") or row.get("acct_name"),
+        _job(row).get("name") or "N/A",
+        row.get("input_area"),
+        row.get("stone_type_name"),
+        row.get("stone_color_name"),
+        row.get("stone_thickness_value"),
+        row.get("edge_name"),
+    ]
+    return " - ".join(str(part) for part in parts if part)
+
+
+def _shop_note(row: FabRow) -> str:
+    notes = row.get("fab_notes") if isinstance(row.get("fab_notes"), list) else row.get("notes")
+    for note in notes if isinstance(notes, list) else []:
+        if isinstance(note, Mapping) and note.get("stage") == "shop":
+            return f"{note.get('note')} (by {note.get('created_by_name') or 'Unknown'})"
+    return "No notes"
+
+
+def _fixed2_field(field: str) -> Callable[[FabRow], str]:
+    return lambda row: _fixed2(row.get(field))
+
+
+FAB_EXPORT_LISTS["shop_planning"] = FabExportList(
+    "shop-cut-planning",
+    ("shop_est_completion_date", "shop_cut_date_scheduled", "shop_office_date_scheduled", "fab_id", "job_no",
+     "fab_info", "total_sq_ft", "wl_ln_ft", "wj_miter_lnft", "sl_ln_ft", "saw_miter_lnft", "edging_ln_ft",
+     "cnc_ln_ft", "milter_ln_ft", "total_cut_ln_ft", "percent_complete", "fab_type", "pieces", "shop_fab_notes"),
+    {
+        "shop_est_completion_date": ExportColumn(
+            "Shop EST Completion Date",
+            lambda row: _us_date(row.get("shop_est_completion_date"))
+            or ("Date needed" if row.get("needs_shop_est_date") else "-"),
+        ),
+        "shop_cut_date_scheduled": ExportColumn("SHOP CUT DATE SCHEDULED", _shop_cut_date),
+        "shop_office_date_scheduled": ExportColumn(
+            "OFFICE CUT DATE SCHEDULED", lambda row: _us_date(row.get("shop_date_schedule")) or "-"
+        ),
+        "job_no": ExportColumn("JOB NO", lambda row: _job(row).get("job_number") or "N/A"),
+        "fab_info": ExportColumn("FAB INFO", _shop_planning_fab_info),
+        "total_sq_ft": ExportColumn("TOTAL SQ FT", _fixed2_field("total_sqft")),
+        "wl_ln_ft": ExportColumn("CUT WJ:LN FT", _fixed2_field("wj_linft")),
+        "wj_miter_lnft": ExportColumn("WJ MITER:LN FT", _fixed2_field("wj_miter_lnft")),
+        "sl_ln_ft": ExportColumn("CUT SAW:LN FT", _fixed2_field("saw_cut_lnft")),
+        "saw_miter_lnft": ExportColumn("SAW MITER:LN FT", _fixed2_field("saw_miter_lnft")),
+        "edging_ln_ft": ExportColumn("EDGING:LN FT", _fixed2_field("edging_linft")),
+        "cnc_ln_ft": ExportColumn("CNC:LN FT", _fixed2_field("cnc_linft")),
+        "milter_ln_ft": ExportColumn("MILTER:LN FT", _fixed2_field("miter_linft")),
+        "total_cut_ln_ft": ExportColumn("TOTAL CUT LN FT", _fixed2_field("total_cut_lnft")),
+        "percent_complete": ExportColumn("% COMPLETE", lambda row: _fixed2(row.get("percentage_completion")) + "%"),
+        "fab_type": ExportColumn("FAB TYPE", lambda row: (row.get("fab_type") or "N/A").upper()),
+        "pieces": ExportColumn("NO. OF PIECES", lambda row: _number(row.get("no_of_pieces") or 0)),
+        "shop_fab_notes": ExportColumn("SHOP NOTES", _shop_note),
+    },
+)
+
+
 def fab_export_list(list_key: Optional[str]) -> FabExportList:
     """The export set-up for ``list``; ValueError naming the known lists when it is not one."""
     key = (list_key or "fabs").strip().lower()
