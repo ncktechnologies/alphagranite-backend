@@ -71,6 +71,16 @@ def in_slabsmith(fab_id: int) -> bool:
     return _stage(fab_id) in ("sales_ct", "revision") and needed and fab_id % 10 != 3
 
 
+def _sct_completed(fab_id: int) -> bool:
+    return fab_id % 5 != 0
+
+
+def in_cost_of_stone(fab_id: int) -> bool:
+    """SCT done (or not needed), no cost entered yet, and not a resurface or punch-out FAB."""
+    past_sct = _sct_completed(fab_id) or fab_id % 10 == 0
+    return past_sct and fab_id % 4 != 1 and _fab_type(fab_id) == "standard"
+
+
 def _fab_type(fab_id: int) -> str:
     if fab_id % 13 == 0:
         return "PUNCHOUT-AG"
@@ -126,6 +136,9 @@ async def api():
                 "slab_smith_ag_needed": fab_id % 2 == 0, "slab_smith_cust_needed": fab_id % 3 == 0,
                 "slabsmith_completed_date": NOW if fab_id % 10 == 3 else None,
                 "draft_completed_date": _draft_completed(fab_id),
+                "sct_completed": _sct_completed(fab_id), "sct_needed": fab_id % 10 != 0,
+                "sct_completed_date": NOW - timedelta(days=fab_id % 12) if _sct_completed(fab_id) else None,
+                "cost_of_stone": 100.0 if fab_id % 4 == 1 else None,
                 # Many FABs share a timestamp, so the widget's own order has ties.
                 "created_at": NOW + timedelta(hours=fab_id % 7), "updated_at": NOW + timedelta(hours=fab_id % 5),
                 "final_programming_completed_date": NOW - timedelta(days=fab_id % 9),
@@ -479,3 +492,87 @@ async def test_slabsmith_page_export_and_refusals(api):
     assert (await api.get(SLABSMITH, params={"sort_by": "nonsense"})).status_code == 400
     body = (await api.get(SLABSMITH, params={"limit": 5})).json()
     assert {"total", "page", "per_page", "data"} <= set(body["data"]) and len(body["data"]["data"]) == 5
+
+
+# ---- Cost of Stone ----
+
+COST = "/api/v1/fabs/cost-of-stone"
+COST_HEADINGS = ["ON HOLD", "FAB TYPE", "FAB ID", "JOB NO", "FAB INFO", "Cost Of Stone", "TOTAL SQ FT", "REVENUE"]
+COST_ID = COST_HEADINGS.index("FAB ID")
+
+
+async def _cost_pages(api, **params):
+    rows, total = await _pages(api, COST, page_size=100, **params)
+    return [{**row, "id": row["fab_id"]} for row in rows], total
+
+
+@pytest.mark.parametrize("filters", [
+    {},
+    {"fab_type": "standard"},
+    {"search": "21011", "type": "job_number"},
+    {"search": "Smith", "type": "account_name"},
+    {"sct_completed_start": "2026-01-01", "sct_completed_end": "2026-01-03"},
+])
+async def test_cost_of_stone_export_has_every_fab_of_the_filtered_queue(api, filters):
+    listed, total = await _cost_pages(api, **filters)
+    rows = await _export(api, COST, **filters)
+    assert rows[0] == COST_HEADINGS
+    assert [row[COST_ID] for row in rows[1:]] == [str(fab["id"]) for fab in listed]
+    assert len(listed) == total > 0
+    assert len({fab["id"] for fab in listed}) == total
+
+
+async def test_cost_of_stone_queue_is_the_fabs_waiting_for_a_cost(api):
+    listed, total = await _cost_pages(api)
+    expected = {fab_id for fab_id in FAB_IDS if in_cost_of_stone(fab_id)}
+    assert {fab["id"] for fab in listed} == expected
+    assert total == len(expected) > 300  # several pages
+    response = await api.get(COST, params={"format": "csv", "scope": "all"})
+    assert 'filename="cost-of-stone.csv"' in response.headers["content-disposition"]
+
+
+@pytest.mark.parametrize("sort", [
+    {"sort_by": "revenue", "sort_dir": "desc"},
+    {"sort_by": "total_sq_ft", "sort_dir": "asc"},
+    {"sort_by": "job_no", "sort_dir": "desc"},
+    {"sort_by": "fab_id", "sort_dir": "asc"},
+    {"sort_by": "fab_type", "sort_dir": "asc"},
+])
+async def test_cost_of_stone_sort_covers_the_whole_queue_and_the_export_follows_it(api, sort):
+    listed, total = await _cost_pages(api, **sort)
+    assert len({fab["id"] for fab in listed}) == total == len(listed)
+    exported = [row[COST_ID] for row in (await _export(api, COST, **sort))[1:]]
+    assert exported == [str(fab["id"]) for fab in listed]
+    if sort["sort_by"] == "revenue":
+        values = [fab["revenue"] for fab in listed]
+        assert values == sorted(values, reverse=True) and values[0] > values[-1]
+
+
+async def test_cost_of_stone_without_a_sort_keeps_the_oldest_sct_first(api):
+    listed, _ = await _cost_pages(api)
+    far = NOW + timedelta(days=9999)
+    keys = [(NOW - timedelta(days=fab["id"] % 12) if _sct_completed(fab["id"]) else far, -fab["id"]) for fab in listed]
+    assert keys == sorted(keys)  # oldest SCT completion first, newest FAB first within a day, no date last
+    assert keys[-1][0] == far
+
+
+async def test_cost_of_stone_export_cells_read_as_the_table_shows_them(api):
+    rows = {row[COST_ID]: dict(zip(COST_HEADINGS, row)) for row in (await _export(api, COST))[1:]}
+    assert rows["2"] == {
+        "ON HOLD": "Active", "FAB TYPE": "STANDARD", "FAB ID": "2", "JOB NO": "21003", "FAB INFO": "Smith Homes - Job 3",
+        "Cost Of Stone": "-", "TOTAL SQ FT": "74", "REVENUE": "6",
+    }
+
+
+async def test_cost_of_stone_page_export_and_refusals(api):
+    params = {"skip": 25, "limit": 25, "sort_by": "fab_id", "sort_dir": "desc"}
+    page = (await api.get(COST, params=params)).json()["data"]["data"]
+    response = await api.get(COST, params={**params, "format": "csv", "columns": "fab_id,revenue,nope"})
+    rows = list(csv.reader(io.StringIO(response.text.lstrip("\ufeff"))))
+    assert rows[0] == ["FAB ID", "REVENUE"] and response.headers["x-export-skipped-columns"] == "nope"
+    assert [row[0] for row in rows[1:]] == [str(fab["fab_id"]) for fab in page]
+    assert (await api.get(COST, params={"sort_by": "gp"})).status_code == 400  # not a column of this queue
+    assert (await api.get(COST, params={"sort_by": "fab_id", "sort_dir": "sideways"})).status_code == 400
+    body = (await api.get(COST, params={"limit": 5})).json()
+    assert {"total", "page", "per_page", "data", "grouped_by_sct_completed_date"} <= set(body["data"])
+    assert len(body["data"]["data"]) == 5

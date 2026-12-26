@@ -647,3 +647,19 @@ def test_slabsmith_columns_read_as_the_widget_shows_them():
     assert [labels[c].label for c in ("slabsmith_operator", "timer_status", "slabsmith_notes")] == [
         "SlabSmith Drafter", "SlabSmith Status", "SlabSmith Notes",
     ]
+
+
+def test_cost_of_stone_columns_read_as_the_queue_shows_them():
+    row = {"fab_id": 15961, "fab_type": "standard", "job_number": "21076-A", "job_name": "Smith Kitchen",
+           "account_name": "Smith Homes", "stone_type_name": "Quartz", "stone_color_name": "Calacatta",
+           "stone_thickness_value": "3cm", "input_area": "Kitchen", "edge_name": "Eased",
+           "total_sqft": 42.0, "revenue": 1200.5, "cost_of_stone": None}
+    cells, skipped = _cells("cost_of_stone", "on_hold,fab_type,fab_id,job_no,fab_info,stone_cost,total_sq_ft,revenue", row)
+    assert skipped == []
+    assert cells == [
+        "Active", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased", "-", "42", "1200.5",
+    ]
+    blank, _ = _cells("cost_of_stone", "job_no,fab_info,stone_cost,total_sq_ft,revenue", {"fab_id": 1, "cost_of_stone": 12.345})
+    assert blank == ["", "", "12.35", "0", "0"]
+    assert export.FAB_EXPORT_LISTS["cost_of_stone"].columns["stone_cost"].label == "Cost Of Stone"
