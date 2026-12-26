@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from fastapi import HTTPException, status
 
 from src.app.database.user import User
+from src.app.database.role import Role
 from src.app.database.status import Status
 from src.app.database.user_role import UserRole
 from src.app.database.department import Department
@@ -426,9 +427,10 @@ class EmployeeService:
         sort_order: str = "desc"
     ):
        
-        query = select(User, Department.name, Status.name)
+        query = select(User, Department.name, Status.name, Role.name)
         query = query.join(Department, User.department == Department.id)
         query = query.join(Status, User.status == Status.value_id)
+        query = query.outerjoin(Role, User.role_id == Role.id)
         
         if search:
             search_term = f"%{search}%"
@@ -471,6 +473,7 @@ class EmployeeService:
         table_sort_fields = {
             "name": (func.lower(User.first_name), func.lower(User.last_name)),
             "department_name": (func.lower(Department.name),),
+            "role_name": (func.lower(Role.name),),
             "status_name": (func.lower(Status.name),),
             "hcp_employee_id": (func.lower(User.hcp_employee_id),),
         }
@@ -517,12 +520,13 @@ class EmployeeService:
         rows = result.all()
         employees = []
         for row in rows:
-            employee, department_name, status_name = row
+            employee, department_name, status_name, role_name = row
             employee_dict = employee.__dict__.copy()
             for key in ["is_locked", "failed_login_attempts", "password"]:
                 employee_dict.pop(key, None)
             employee_dict["department_name"] = department_name
             employee_dict["status_name"] = status_name
+            employee_dict["role_name"] = role_name
             employees.append(employee_dict)
         
         return {

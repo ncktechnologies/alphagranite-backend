@@ -1,7 +1,6 @@
 """The Employees table as a CSV export (SOW M1 T2): each cell as the web table writes it.
 
-Web: src/pages/employers/components/employer.tsx. The list does not return a role name,
-so the table shows "-" under ROLE for everyone and the file does the same.
+Web: src/pages/employers/components/employer.tsx.
 """
 from typing import Any, Mapping
 
