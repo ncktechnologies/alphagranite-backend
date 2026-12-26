@@ -467,13 +467,25 @@ class EmployeeService:
             "department": User.department,
             "status": User.status
         }
-        
-        sort_field = valid_sort_fields.get(sort_by, User.id)
-        
-        if sort_order.lower() == "desc":
-            query = query.order_by(sort_field.desc())
+        # The Employees table's columns, sorted as they read (names, not ids; case ignored).
+        table_sort_fields = {
+            "name": (func.lower(User.first_name), func.lower(User.last_name)),
+            "department_name": (func.lower(Department.name),),
+            "status_name": (func.lower(Status.name),),
+            "hcp_employee_id": (func.lower(User.hcp_employee_id),),
+        }
+
+        descending = (sort_order or "asc").lower() == "desc"
+        if sort_by in table_sort_fields:
+            # An employee without a value comes last either way.
+            ordering = [
+                (field.desc() if descending else field.asc()).nulls_last() for field in table_sort_fields[sort_by]
+            ]
         else:
-            query = query.order_by(sort_field.asc())
+            sort_field = valid_sort_fields.get(sort_by, User.id)
+            ordering = [sort_field.desc() if descending else sort_field.asc()]
+        # Employee id last, so employees the sort leaves equal keep one order from page to page.
+        query = query.order_by(*ordering, User.id.asc())
         
         count_query = select(func.count()).select_from(User)
         if search:

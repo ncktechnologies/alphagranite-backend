@@ -14,6 +14,10 @@ from src.app.utils.permissions import PermissionChecker
 # Note: Employees are stored in the same 'users' table as regular users,
 # they are differentiated by roles and permissions
 from src.app.utils.helpers import success_response, call_service
+from src.app.service.employee_list_export import EMPLOYEE_EXPORT_COLUMNS, EMPLOYEE_EXPORT_DEFAULT_COLUMNS
+from src.app.utils.csv_export import (
+    EXPORT_ROW_LIMIT, csv_response, ensure_within_export_limit, export_mode, resolve_export_columns, stream_csv,
+)
 from fastapi import APIRouter, Depends, Request, BackgroundTasks, Path, Query, HTTPException, status, Body 
 from src.app.utils.enrichment import enrich_employee_with_profile_image, enrich_employees_with_profile_images
 from src.app.interface.employee_schemas import (
@@ -415,8 +419,12 @@ async def get_employees(
     role_id: Optional[int] = Query(None, description="Filter by role ID"),
     email: Optional[str] = Query(None, description="Filter by exact email address"),
     phone: Optional[str] = Query(None, description="Filter by phone number"),
-    sort_by: Optional[str] = Query("first_name", description="Field to sort by (id, first_name, last_name, email, created_at)"),
+    sort_by: Optional[str] = Query("first_name", description="Field to sort by (id, first_name, last_name, email, created_at, username; or a column of the Employees table: name, department_name, status_name, hcp_employee_id)"),
     sort_order: Optional[str] = Query("asc", description="Sort order (asc, desc)"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every employee matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     current_user: User = Depends(PermissionChecker("employees", "read")),
     db: Session = Depends(get_db)
 ):
@@ -432,7 +440,19 @@ async def get_employees(
     - Filter by exact email or phone
     - Sort by various fields in ascending or descending order
     """
-    
+
+    # Check the export options before touching the database.
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            EMPLOYEE_EXPORT_COLUMNS, EMPLOYEE_EXPORT_DEFAULT_COLUMNS, columns, headers
+        )
+    if export == "all":
+        # Every employee matching the filters, in the list's order.
+        skip, limit = 0, EXPORT_ROW_LIMIT
+
     # Call service using helper for error handling
     result = await call_service(
         EmployeeService.get_employees,
@@ -448,7 +468,17 @@ async def get_employees(
         sort_by=sort_by,
         sort_order=sort_order
     )
-    
+
+    if export:
+        if export == "all":
+            ensure_within_export_limit(result["total"] or 0)
+        rows = result["data"]
+
+        async def employee_rows():
+            yield rows
+
+        return csv_response("employees", stream_csv(export_columns, employee_rows()), skipped_columns, row_count=len(rows))
+
     # Enrich employees with profile image URLs
     if result["data"]:
         employees_data = result["data"]
