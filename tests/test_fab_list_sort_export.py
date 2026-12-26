@@ -494,3 +494,172 @@ def test_cut_list_measurements_sort_with_a_missing_value_as_zero():
     gp_sql = _paged("gp", "asc")
     assert "ORDER BY CASE WHEN (fabs.revenue IS NULL AND fabs.cost_of_stone IS NULL) THEN fabs.gp ELSE coalesce(fabs.revenue" in gp_sql
     assert "ASC NULLS LAST, fabs.id ASC" in gp_sql
+
+
+# ---------- Shop Planning ----------
+# Cell-for-cell equality with the web table is proved in tests/test_shop_planning_export_postgres.py.
+
+def _plan(plan_id, section, sequence, start):
+    return {"id": plan_id, "planning_section_id": section, "sequence": sequence, "scheduled_start_date": start}
+
+
+@pytest.mark.parametrize("plans, expected", [
+    ([], None),
+    (None, None),
+    ([_plan(1, 3, 1, "2026-01-05T08:00:00")], None),                                              # no cut plan
+    ([_plan(1, 3, 1, "2026-01-05T08:00:00"), _plan(2, 8, 2, None)], 2),                            # waterjet only
+    ([_plan(1, 8, 2, "2026-01-05T08:00:00"), _plan(2, 7, 1, "2026-01-09T08:00:00")], 2),          # lowest sequence
+    ([_plan(1, 7, 1, "2026-01-09T08:00:00"), _plan(2, 8, 1, "2026-01-05T08:00:00")], 2),          # then earliest start
+    ([_plan(1, 7, 1, None), _plan(2, 8, 1, "2026-01-05T08:00:00")], 2),                            # unscheduled last
+    ([_plan(5, 7, 1, "2026-01-05T08:00:00"), _plan(4, 8, 1, "2026-01-05T08:00:00")], 4),          # then plan id
+    ([_plan(1, 7, None, "2026-01-05T08:00:00"), _plan(2, 8, 9, "2026-01-09T08:00:00")], 2),       # no sequence last
+])
+def test_first_cut_plan_is_picked_as_the_web_picks_it(plans, expected):
+    plan = export.first_cut_plan(plans)
+    assert (plan or {}).get("id") == expected
+
+
+@pytest.mark.parametrize("value, expected", [
+    (None, "0.00"), (0, "0.00"), ("", "0.00"), (7, "7.00"), (0.125, "0.13"), (2.675, "2.67"), (1234.5, "1234.50"),
+    (-0.125, "-0.13"), (99.999, "100.00"),
+])
+def test_two_decimals_round_as_the_browser_does(value, expected):
+    assert export._fixed2(value) == expected
+
+
+def test_shop_planning_columns_read_as_the_table_shows_them():
+    row = {**FAB, "shop_est_completion_date": None, "needs_shop_est_date": True, "shop_date_schedule": "2026-01-12T23:00:00-06:00",
+           "plans": [_plan(1, 3, 1, "2026-01-05T08:00:00"), _plan(2, 7, 2, "2026-01-08T23:59:00-06:00")],
+           "wj_linft": 0.125, "saw_cut_lnft": None, "total_cut_lnft": 0.125, "percentage_completion": 44.333,
+           "no_of_pieces": None, "fab_notes": [{"stage": "shop", "note": "Check seams", "created_by_name": None}]}
+    cells, skipped = _cells(
+        "shop_planning",
+        "shop_est_completion_date,shop_cut_date_scheduled,shop_office_date_scheduled,fab_id,job_no,fab_info,total_sq_ft,"
+        "wl_ln_ft,sl_ln_ft,total_cut_ln_ft,percent_complete,fab_type,pieces,shop_fab_notes",
+        row,
+    )
+    assert skipped == []
+    assert cells == [
+        "Date needed", "01/08/2026", "01/12/2026", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Kitchen - Quartz - Calacatta - 3cm - Eased",
+        "42.00", "0.13", "0.00", "0.13", "44.33%", "STANDARD", "0", "Check seams (by Unknown)",
+    ]
+    blank, _ = _cells("shop_planning", "shop_est_completion_date,shop_cut_date_scheduled,shop_office_date_scheduled,job_no,fab_info,fab_type,shop_fab_notes", {"id": 1})
+    assert blank == ["-", "-", "-", "N/A", "N/A", "N/A", "No notes"]
+
+
+def test_shop_planning_sort_keys_compile():
+    cut_date = _paged("shop_cut_date", "asc")
+    assert "shop_cut_plans.planning_section_id IN" in cut_date
+    assert "ORDER BY shop_cut_plans.sequence ASC NULLS LAST, shop_cut_plans.scheduled_start_date ASC NULLS LAST, shop_cut_plans.id ASC" in cut_date
+    assert "coalesce(fabs.saw_cut_lnft, %(coalesce_1)s) + coalesce(fabs.wj_linft, %(coalesce_2)s) DESC NULLS LAST" in _paged("total_cut_lnft", "desc")
+    assert "coalesce(fabs.no_of_pieces" in _paged("pieces", "asc")
+
+
+# ---------- Widgets with their own endpoint ----------
+
+def _widget_options(**overrides):
+    values = {"sort_by": None, "sort_dir": None, "export_format": None, "scope": None, "columns": None, "headers": None}
+    values.update(overrides)
+    return fabs._fab_widget_options("cnc", latest_templating=_latest_templating(), **values)
+
+
+def _latest_templating():
+    return select(Templating).where(Templating.fab_id == Fab.id).order_by(Templating.id.desc()).limit(1).lateral("latest_templating")
+
+
+def _widget_sql(options, limit=25):
+    own_order = lambda query, skip, page_limit: query.offset(skip).limit(page_limit).order_by(Fab.updated_at.asc())  # noqa: E731
+    query = fabs._page_fab_widget(select(Fab.id), options, 50, limit, own_order)
+    return str(query.compile(dialect=postgresql.dialect()))
+
+
+def test_cnc_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "cnc_linft": 12.5, "cnc_session": {"status": "drafting", "user_name": "Cora Cnc"},
+           "cnc_data": {"drafter_name": "Cora Cnc"},
+           "fab_notes": [{"stage": "cnc", "note": "Check the sink cut-out", "created_by_name": "Cora Cnc"}]}
+    cells, skipped = _cells("cnc", "on_hold,fab_type,fab_id,job_no,cnc_operator,timer_status,cnc_ln_ft", row)
+    assert skipped == []
+    assert cells == ["Active", "STANDARD", "15961", "21076-A", "Cora Cnc", "Running (Cora Cnc)", "12.5"]
+    assert "Check the sink cut-out" in _cells("cnc", "cnc_notes", row)[0][0]
+    blank, _ = _cells("cnc", "cnc_operator,timer_status,cnc_ln_ft", {"id": 1, "cnc_linft": 0, "cnc_data": None})
+    assert blank == ["-", "Not Started", "-"]
+    assert _cells("cnc", "cnc_ln_ft", {"cnc_linft": 30.0})[0] == ["30"]
+    assert [export.FAB_EXPORT_LISTS["cnc"].columns[c].label for c in ("cnc_operator", "timer_status", "cnc_ln_ft")] == [
+        "CNC Programmer", "CNC Status", "CNC LIN FT",
+    ]
+
+
+def test_a_widget_sort_orders_the_whole_list_and_no_sort_keeps_the_widgets_own_order():
+    sorted_sql = _widget_sql(_widget_options(sort_by="cnc_linft", sort_dir="desc"))
+    assert "ORDER BY coalesce(fabs.cnc_linft, %(coalesce_1)s) DESC NULLS LAST, fabs.id" in sorted_sql
+    assert "fabs.updated_at" not in sorted_sql
+    assert "CASE WHEN (fabs.status_id = %(status_id_1)s)" in _widget_sql(_widget_options(sort_by="on_hold_first"))
+    own = _widget_sql(_widget_options())
+    assert "ORDER BY fabs.updated_at ASC, fabs.id ASC" in own  # FAB id only breaks ties
+    assert "LIMIT %(param_1)s" in own
+    assert "LIMIT ALL" in _widget_sql(_widget_options(), limit=None)  # the export: every row
+
+
+def test_widget_options_refuse_what_the_list_cannot_do():
+    from fastapi import HTTPException
+
+    for bad in ({"sort_by": "nonsense"}, {"sort_by": "fab_id", "sort_dir": "sideways"}, {"export_format": "xlsx"},
+                {"export_format": "csv", "scope": "everything"}):
+        with pytest.raises(HTTPException) as refused:
+            _widget_options(**bad)
+        assert refused.value.status_code == 400
+    plain = _widget_options()
+    assert plain.export is None and plain.order_by is None
+    chosen = _widget_options(export_format="csv", scope="all", columns="fab_id,not_a_column,cnc_ln_ft")
+    assert chosen.export == "all" and chosen.filename == "cnc-programming"
+    assert chosen.skipped_columns == ["not_a_column"]
+
+
+def test_install_to_schedule_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "shop_est_completion_date": "2026-01-08T23:30:00-06:00", "estimated_completion_date": "2026-02-01T08:00:00",
+           "revenue": 1200.0, "gp": 0, "percentage_completion": 33.5, "shop_current_stage": "Edging",
+           "fab_notes": [{"stage": "install_scheduling", "note": "Call before coming"}]}
+    columns = "on_hold,shop_est_completion_date,fab_type,fab_id,total_sq_ft,revenue,gp,install_scheduling_notes,percent_complete,shop_status"
+    cells, skipped = _cells("install_to_schedule", columns, row)
+    assert skipped == []
+    assert cells == ["Active", "Jan 08, 2026", "STANDARD", "15961", "42", "1200", "", "Call before coming", "33.5%", "Edging"]
+    # No shop date: the date the plans end; neither: a dash.
+    assert _cells("install_to_schedule", "shop_est_completion_date", {**row, "shop_est_completion_date": None})[0] == ["Feb 01, 2026"]
+    blank, _ = _cells("install_to_schedule", "shop_est_completion_date,total_sq_ft,revenue,gp,percent_complete,shop_status", {"id": 1})
+    assert blank == ["-", "-", "-", "-", "-", "-"]
+    labels = export.FAB_EXPORT_LISTS["install_to_schedule"].columns
+    assert [labels[c].label for c in ("shop_est_completion_date", "percent_complete", "install_scheduling_notes")] == [
+        "Est Shop Date", "% COMPLETE", "Install Notes",
+    ]
+
+
+def test_slabsmith_columns_read_as_the_widget_shows_them():
+    row = {**FAB, "slabsmith_session": {"status": "active", "user_name": "Sam Slab"},
+           "slabsmith_data": {"drafter_name": "Sam Slab"},
+           "fab_notes": [{"stage": "slab_smith_request", "note": "Match the veining"}]}
+    cells, skipped = _cells("slabsmith", "on_hold,fab_type,fab_id,job_no,slabsmith_operator,total_sq_ft,timer_status,slabsmith_notes", row)
+    assert skipped == []
+    assert cells == ["Active", "STANDARD", "15961", "21076-A", "Sam Slab", "42", "Running (Sam Slab)", "Match the veining"]
+    blank, _ = _cells("slabsmith", "slabsmith_operator,total_sq_ft,timer_status", {"id": 1, "slabsmith_data": None})
+    assert blank == ["-", "-", "Not Started"]
+    labels = export.FAB_EXPORT_LISTS["slabsmith"].columns
+    assert [labels[c].label for c in ("slabsmith_operator", "timer_status", "slabsmith_notes")] == [
+        "SlabSmith Drafter", "SlabSmith Status", "SlabSmith Notes",
+    ]
+
+
+def test_cost_of_stone_columns_read_as_the_queue_shows_them():
+    row = {"fab_id": 15961, "fab_type": "standard", "job_number": "21076-A", "job_name": "Smith Kitchen",
+           "account_name": "Smith Homes", "stone_type_name": "Quartz", "stone_color_name": "Calacatta",
+           "stone_thickness_value": "3cm", "input_area": "Kitchen", "edge_name": "Eased",
+           "total_sqft": 42.0, "revenue": 1200.5, "cost_of_stone": None}
+    cells, skipped = _cells("cost_of_stone", "on_hold,fab_type,fab_id,job_no,fab_info,stone_cost,total_sq_ft,revenue", row)
+    assert skipped == []
+    assert cells == [
+        "Active", "STANDARD", "15961", "21076-A",
+        "Smith Homes - Smith Kitchen - Quartz - Calacatta - 3cm - Kitchen - Eased", "-", "42", "1200.5",
+    ]
+    blank, _ = _cells("cost_of_stone", "job_no,fab_info,stone_cost,total_sq_ft,revenue", {"fab_id": 1, "cost_of_stone": 12.345})
+    assert blank == ["", "", "12.35", "0", "0"]
+    assert export.FAB_EXPORT_LISTS["cost_of_stone"].columns["stone_cost"].label == "Cost Of Stone"

@@ -1,4 +1,5 @@
 from datetime import datetime, date, timedelta
+from dataclasses import dataclass
 from typing import List, Literal, Optional
 from decimal import Decimal
 import logging
@@ -48,7 +49,7 @@ from src.app.utils.csv_export import (
     EXPORT_BATCH_SIZE, csv_response, ensure_within_export_limit, export_mode,
     resolve_export_columns, stream_csv,
 )
-from src.app.service.fab_list_export import fab_export_list
+from src.app.service.fab_list_export import SHOP_CUT_SECTION_IDS, fab_export_list
 from src.app.service.notifications import schedule_est_completion_date_email
 from src.app.utils.redo import apply_ag_redo_revenue, is_ag_redo
 from src.app.utils.permissions import PermissionChecker
@@ -1249,7 +1250,7 @@ async def get_fabs(
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),  # NEW
     plan_view: Optional[str] = Query(None, description="Plan view filter for shop stage: 'all' to return all shop cut plans regardless of active status, 'active' (default) returns only active plans"),
-    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
+    sort_by: Optional[str] = Query(None, description="Sort the whole filtered list. A column: fab_id, fab_type, job_no, job_name, acct_name, sales_person_name, total_sq_ft, no_of_pieces, revenue, current_stage, on_hold, template_schedule, install_date, created_at, updated_at, template_completed_date, predraft_completed_date, draft_completed_date, sct_completed_date, shop_date_schedule, final_programming_completed_date, shop_est_completion_date, slabsmith_completed_date, cost_of_stone, revised, install_end_date, job_project_value, gp, wj_linft, wj_miter_lnft, edging_linft, cnc_linft, miter_linft, saw_cut_lnft, saw_miter_lnft, total_cut_lnft, shop_cut_date, pieces (with sort_dir). Or a fixed order: 'fab_id_desc' (newest FABs first), 'job_number_desc', 'on_hold_first'/'on_hold_last'. Without it the stage's own order is kept."),
     sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
     export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
     scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
@@ -1651,6 +1652,14 @@ async def get_fabs(
     }
 
 
+# sort_by on the FAB widgets that have their own endpoint.
+_WIDGET_SORT_BY_HELP = (
+    "Sort the whole filtered list by a column (the same names GET /fabs takes, e.g. fab_id, fab_type, "
+    "job_no, total_sq_ft, cnc_linft; with sort_dir) or a fixed order ('on_hold_first', 'on_hold_last', "
+    "'fab_id_desc'). Without it the widget's own order is kept."
+)
+
+
 @router.get("/fabs/cnc-widget")
 async def get_fabs_for_cnc_widget(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
@@ -1680,6 +1689,12 @@ async def get_fabs_for_cnc_widget(
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
+    sort_by: Optional[str] = Query(None, description=_WIDGET_SORT_BY_HELP),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1699,13 +1714,6 @@ async def get_fabs_for_cnc_widget(
         None,
     )
 
-    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
-        return {
-            "success": True,
-            "message": "FABs retrieved successfully",
-            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
-        }
-
     # Step 2: Build latest templating subquery
     latest_templating = (
         select(Templating)
@@ -1714,6 +1722,18 @@ async def get_fabs_for_cnc_widget(
         .limit(1)
         .lateral("latest_templating")
     )
+
+    # Check the sort and export options before touching the list.
+    options = _fab_widget_options("cnc", sort_by, sort_dir, export_format, scope, columns, headers, latest_templating)
+
+    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
+        if options.export:
+            return _empty_fab_widget_export(options)
+        return {
+            "success": True,
+            "message": "FABs retrieved successfully",
+            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
+        }
 
     # Step 3: Build main query
     search_filter = None
@@ -1775,33 +1795,22 @@ async def get_fabs_for_cnc_widget(
         )
 
     # Step 4: Apply pagination and ordering
-    query = _apply_pagination_and_ordering(query, skip, limit, current_stage, latest_templating)
+    def stage_order(ordered_query, page_skip, page_limit):
+        return _apply_pagination_and_ordering(ordered_query, page_skip, page_limit, current_stage, latest_templating)
+
+    if options.export == "all":
+        return await _export_all_fab_widget(db, query, options, stage_order, latest_templating, _hydrate_shop_widget_rows)
+
+    query = _page_fab_widget(query, options, skip, limit, stage_order)
 
     result = await db.execute(query)
     rows = result.all()
 
-    # Step 5: Convert rows to dictionaries
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    # Steps 5-6.1: Convert rows to dictionaries and batch load their related data and plans
+    fabs = await _hydrate_shop_widget_rows(db, rows)
 
-    # Step 6: Batch load related data
-    await _batch_load_fab_related_data(db, fabs)
-
-    # Step 6.1: Batch load plans and attach per FAB
-    fab_ids = [f["id"] for f in fabs]
-    plans_map = await get_plans_map_for_fabs(db, fab_ids)
-    for f in fabs:
-        plans = plans_map.get(f["id"], [])
-        f["plans"] = plans
-
-        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
-        f["estimated_completion_date"] = estimated_completion_date
-        f["percentage_completion"] = percentage_completion
-        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
-            f.get("shop_est_completion_date"),
-            plans,
-            f.get("shop_est_completion_cleared_at"),
-        )
-        f["shop_current_stage"] = _get_shop_current_stage(plans)
+    if options.export == "page":
+        return _fab_widget_page_export(options, fabs)
 
     # Step 7: Get total count
     count_query = select(func.count(Fab.id)).select_from(Fab)
@@ -2054,6 +2063,12 @@ async def get_fabs_with_shop_est_completion(
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
     search: Optional[str] = Query(None, description="Search value"),
     type: Optional[str] = Query(None, description="Field to apply search to: fab_id, job_number, job_name, account_name"),
+    sort_by: Optional[str] = Query(None, description=_WIDGET_SORT_BY_HELP),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with a sort_by column"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the list as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -2073,13 +2088,6 @@ async def get_fabs_with_shop_est_completion(
         date_filter if current_stage == "templating" else None
     )
 
-    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
-        return {
-            "success": True,
-            "message": "FABs retrieved successfully",
-            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
-        }
-
     # Step 2: Build latest templating subquery
     latest_templating = (
         select(Templating)
@@ -2088,6 +2096,20 @@ async def get_fabs_with_shop_est_completion(
         .limit(1)
         .lateral("latest_templating")
     )
+
+    # Check the sort and export options before touching the list.
+    options = _fab_widget_options(
+        "install_to_schedule", sort_by, sort_dir, export_format, scope, columns, headers, latest_templating
+    )
+
+    if templating_fab_ids is not None and len(templating_fab_ids) == 0:
+        if options.export:
+            return _empty_fab_widget_export(options)
+        return {
+            "success": True,
+            "message": "FABs retrieved successfully",
+            "data": {"total": 0, "page": 1, "per_page": limit, "data": []}
+        }
 
     # Step 3: Build main query
     search_filter = None
@@ -2144,69 +2166,29 @@ async def get_fabs_with_shop_est_completion(
 
     # Step 4: Apply pagination and ordering
     # Keep FABs with shop_est_completion_date first (oldest to newest), then undated FABs.
-    query = query.offset(skip).limit(limit).order_by(
-        sa.case((Fab.shop_est_completion_date.is_(None), 1), else_=0),
-        Fab.shop_est_completion_date.asc().nullslast(),
-        Fab.updated_at.asc().nullsfirst(),
-        Fab.created_at.asc(),
-    )
+    def dated_first(ordered_query, page_skip, page_limit):
+        return ordered_query.offset(page_skip).limit(page_limit).order_by(
+            sa.case((Fab.shop_est_completion_date.is_(None), 1), else_=0),
+            Fab.shop_est_completion_date.asc().nullslast(),
+            Fab.updated_at.asc().nullsfirst(),
+            Fab.created_at.asc(),
+        )
+
+    if options.export == "all":
+        return await _export_all_fab_widget(
+            db, query, options, dated_first, latest_templating, _hydrate_install_to_schedule_rows
+        )
+
+    query = _page_fab_widget(query, options, skip, limit, dated_first)
 
     result = await db.execute(query)
     rows = result.all()
 
-    # Step 5: Convert rows to dictionaries
-    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    # Steps 5-6.2: Convert rows to dictionaries and batch load their related data, plans and install details
+    fabs = await _hydrate_install_to_schedule_rows(db, rows)
 
-    # Step 6: Batch load related data
-    await _batch_load_fab_related_data(db, fabs)
-
-    # Step 6.1: Batch load plans and attach per FAB
-    fab_ids = [f["id"] for f in fabs]
-    plans_map = await get_plans_map_for_fabs(db, fab_ids)
-    for f in fabs:
-        plans = plans_map.get(f["id"], [])
-        f["plans"] = plans
-
-        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
-        f["estimated_completion_date"] = estimated_completion_date
-        f["percentage_completion"] = percentage_completion
-        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
-            f.get("shop_est_completion_date"),
-            plans,
-            f.get("shop_est_completion_cleared_at"),
-        )
-        f["shop_current_stage"] = _get_shop_current_stage(plans)
-
-    # Step 6.2: Batch load install scheduling and attach per FAB
-    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
-    for f in fabs:
-        install_details = install_scheduling_map.get(f["id"])
-        if install_details is not None:
-            # Ensure JSON-safe payload in this endpoint response.
-            f["install_details"] = jsonable_encoder(install_details)
-        else:
-            # Provide a default object so install_details is never null.
-            f["install_details"] = {
-                "id": None,
-                "fab_id": f["id"],
-                "installer_id": None,
-                "installer_name": None,
-                "extra_crew_1_id": None,
-                "extra_crew_1_name": None,
-                "extra_crew_2_id": None,
-                "extra_crew_2_name": None,
-                "extra_crew_3_id": None,
-                "extra_crew_3_name": None,
-                "scheduled_install_date": None,
-                "scheduled_end_date": None,
-                "actual_install_date": None,
-                "total_sqft": str(f.get("total_sqft")) if f.get("total_sqft") is not None else None,
-                "is_completed": False,
-                "status_id": f.get("status_id"),
-                "created_at": None,
-                "updated_at": None,
-                "updated_by": None,
-            }
+    if options.export == "page":
+        return _fab_widget_page_export(options, fabs)
 
     # Step 6.3: Group fabs by month → day using estimated_completion_date
     def _build_completion_date_groups(fab_list: list) -> list:
@@ -4502,6 +4484,24 @@ def _latest_install_scheduled_date_expr():
         .scalar_subquery()
     )
 
+def _first_cut_plan_date_expr():
+    """Scheduled start of the FAB's first cut plan (SHOP CUT DATE SCHEDULED on Shop Planning).
+
+    The same pick as fab_list_export.first_cut_plan: lowest sequence, then earliest start, then id.
+    """
+    return (
+        select(ShopCutPlan.scheduled_start_date)
+        .where(ShopCutPlan.fab_id == Fab.id, ShopCutPlan.planning_section_id.in_(SHOP_CUT_SECTION_IDS))
+        .order_by(
+            ShopCutPlan.sequence.asc().nulls_last(),
+            ShopCutPlan.scheduled_start_date.asc().nulls_last(),
+            ShopCutPlan.id.asc(),
+        )
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
 def _latest_install_end_date_expr():
     """End date of the FAB's latest install schedule (the INSTALL DATE Job Status shows)."""
     return (
@@ -4609,6 +4609,11 @@ FAB_SORT_COLUMNS = {
         for name in ("wj_linft", "wj_miter_lnft", "edging_linft", "cnc_linft", "miter_linft",
                      "saw_cut_lnft", "saw_miter_lnft")
     },
+    # Shop Planning: TOTAL CUT LN FT (see _add_total_cut_lnft) and the first cut plan's date.
+    "total_cut_lnft": SortColumn(func.coalesce(Fab.saw_cut_lnft, 0) + func.coalesce(Fab.wj_linft, 0)),
+    "shop_cut_date": SortColumn(_first_cut_plan_date_expr()),
+    # Shop tables show a FAB without a piece count as 0.
+    "pieces": SortColumn(func.coalesce(Fab.no_of_pieces, 0)),
 }
 
 
@@ -4707,6 +4712,140 @@ async def _hydrate_fab_list_rows(db: AsyncSession, rows) -> List[dict]:
     return fabs
 
 
+# ---- Sort and export for the FAB widgets that have their own endpoint (CNC, Install to Schedule) ----
+
+
+@dataclass(frozen=True)
+class _FabWidgetOptions:
+    """What a widget request asked for on top of its filters: a sort and/or a CSV export."""
+    sort_by: Optional[str]
+    order_by: Optional[list]
+    export: Optional[str]  # None (JSON), "page" or "all"
+    columns: list
+    skipped_columns: list
+    filename: str
+
+
+def _fab_widget_options(
+    list_key: str, sort_by: Optional[str], sort_dir: Optional[str], export_format: Optional[str],
+    scope: Optional[str], columns: Optional[str], headers: Optional[str], latest_templating,
+) -> _FabWidgetOptions:
+    """Validated sort and export options; 400 for an unknown sort column, direction, format or scope."""
+    order_by, _ = _fab_list_order_by(sort_by, sort_dir, latest_templating)
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_set = fab_export_list(list_key)
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
+    return _FabWidgetOptions(sort_by, order_by, export, export_columns, skipped_columns, export_set.filename)
+
+
+def _page_fab_widget(query, options: _FabWidgetOptions, skip: int, limit: Optional[int], own_order):
+    """One page of a widget query (``limit=None``: every row) in the requested sort.
+
+    With no sort the widget's own order applies, through ``own_order(query, skip, limit)``;
+    FAB id breaks ties there so pages and the export agree on rows the order leaves equal.
+    """
+    if options.order_by:
+        return query.order_by(*options.order_by).offset(skip).limit(limit)
+    if options.sort_by in SORT_ORDERS:
+        return query.order_by(*SORT_ORDERS[options.sort_by]).offset(skip).limit(limit)
+    return own_order(query, skip, limit).order_by(Fab.id.asc())
+
+
+async def _export_all_fab_widget(db: AsyncSession, query, options: _FabWidgetOptions, own_order, latest_templating, hydrate):
+    """CSV of every FAB the widget query matches, in the order its pages are in."""
+    ids_query = _page_fab_widget(query.with_only_columns(Fab.id), options, 0, None, own_order)
+    matching = (await db.execute(
+        select(func.count()).select_from(ids_query.order_by(None).subquery())
+    )).scalar() or 0
+    ensure_within_export_limit(matching)
+    export_ids = list((await db.execute(ids_query)).scalars().all())
+    return csv_response(
+        options.filename,
+        stream_csv(options.columns, _fab_export_batches(db, export_ids, latest_templating, hydrate)),
+        options.skipped_columns,
+        row_count=len(export_ids),
+    )
+
+
+def _fab_widget_page_export(options: _FabWidgetOptions, fabs: List[dict]):
+    """CSV of the page that was asked for."""
+    return csv_response(
+        options.filename, stream_csv(options.columns, _one_export_batch(fabs)), options.skipped_columns,
+        row_count=len(fabs),
+    )
+
+
+def _empty_fab_widget_export(options: _FabWidgetOptions):
+    return csv_response(
+        options.filename, stream_csv(options.columns, _no_export_batches()), options.skipped_columns, row_count=0,
+    )
+
+
+async def _hydrate_shop_widget_rows(db: AsyncSession, rows) -> List[dict]:
+    """Widget rows as the dictionaries the CNC and Install to Schedule lists return."""
+    fabs = [_convert_fab_row_to_dict(row) for row in rows]
+    await _batch_load_fab_related_data(db, fabs)
+
+    fab_ids = [f["id"] for f in fabs]
+    plans_map = await get_plans_map_for_fabs(db, fab_ids)
+    for f in fabs:
+        plans = plans_map.get(f["id"], [])
+        f["plans"] = plans
+
+        estimated_completion_date, percentage_completion = _compute_fab_progress_fields(plans)
+        f["estimated_completion_date"] = estimated_completion_date
+        f["percentage_completion"] = percentage_completion
+        f["shop_est_completion_date"] = _coalesce_shop_est_completion_date(
+            f.get("shop_est_completion_date"),
+            plans,
+            f.get("shop_est_completion_cleared_at"),
+        )
+        f["shop_current_stage"] = _get_shop_current_stage(plans)
+    return fabs
+
+
+async def _hydrate_install_to_schedule_rows(db: AsyncSession, rows) -> List[dict]:
+    """Install to Schedule rows: the shop widget fields plus each FAB's install details."""
+    fabs = await _hydrate_shop_widget_rows(db, rows)
+    fab_ids = [f["id"] for f in fabs]
+
+    install_scheduling_map = await _batch_load_install_scheduling_responses(db, fab_ids)
+    for f in fabs:
+        install_details = install_scheduling_map.get(f["id"])
+        if install_details is not None:
+            # Ensure JSON-safe payload in this endpoint response.
+            f["install_details"] = jsonable_encoder(install_details)
+        else:
+            # Provide a default object so install_details is never null.
+            f["install_details"] = {
+                "id": None,
+                "fab_id": f["id"],
+                "installer_id": None,
+                "installer_name": None,
+                "extra_crew_1_id": None,
+                "extra_crew_1_name": None,
+                "extra_crew_2_id": None,
+                "extra_crew_2_name": None,
+                "extra_crew_3_id": None,
+                "extra_crew_3_name": None,
+                "scheduled_install_date": None,
+                "scheduled_end_date": None,
+                "actual_install_date": None,
+                "total_sqft": str(f.get("total_sqft")) if f.get("total_sqft") is not None else None,
+                "is_completed": False,
+                "status_id": f.get("status_id"),
+                "created_at": None,
+                "updated_at": None,
+                "updated_by": None,
+            }
+    return fabs
+
+
 async def _no_export_batches():
     for batch in ():
         yield batch
@@ -4716,11 +4855,14 @@ async def _one_export_batch(rows: List[dict]):
     yield rows
 
 
-async def _fab_export_batches(db: AsyncSession, fab_ids: List[int], latest_templating):
+async def _fab_export_batches(
+    db: AsyncSession, fab_ids: List[int], latest_templating, hydrate=_hydrate_fab_list_rows,
+):
     """The FABs to export, a batch at a time and in the order of ``fab_ids``.
 
     Runs while the file is being sent, on the request's own session so the same
-    deleted/archived visibility applies as for the list.
+    deleted/archived visibility applies as for the list. ``hydrate`` is the list's own
+    row loader, so a cell is built from what that list returns.
     """
     try:
         for start in range(0, len(fab_ids), EXPORT_BATCH_SIZE):
@@ -4729,7 +4871,7 @@ async def _fab_export_batches(db: AsyncSession, fab_ids: List[int], latest_templ
                 _fab_list_detail_select(latest_templating).where(Fab.id.in_(chunk))
             )).all()
             rows_by_id = {row[0].id: row for row in rows}
-            yield await _hydrate_fab_list_rows(db, [rows_by_id[i] for i in chunk if i in rows_by_id])
+            yield await hydrate(db, [rows_by_id[i] for i in chunk if i in rows_by_id])
             # Keep memory flat on long exports: the rows are plain dictionaries by now.
             db.expunge_all()
     finally:
@@ -6496,6 +6638,36 @@ async def get_resurface_schedule(
     )
 
 
+# Cost of Stone columns the server sorts over the whole queue (its query joins the job and account only).
+COST_OF_STONE_SORT_COLUMNS = {
+    name: FAB_SORT_COLUMNS[name]
+    for name in ("fab_id", "fab_type", "job_no", "job_name", "acct_name", "total_sq_ft", "revenue", "sct_completed_date")
+}
+
+
+def _cost_of_stone_row(row) -> dict:
+    """One Cost of Stone queue row as the list returns it."""
+    sct_completed_dt = row.sct_completed_date
+    return {
+        "fab_id": row.fab_id,
+        "fab_type": row.fab_type,
+        "job_number": row.job_number,
+        "job_name": row.job_name,
+        "account_name": row.account_name,
+        "stone_type_name": row.stone_type_name,
+        "stone_color_name": row.stone_color_name,
+        "edge_name": row.edge_name,
+        "stone_thickness_value": row.stone_thickness_value,
+        "input_area": row.input_area,
+        "fab_info": row.fab_info,
+        "total_sqft": float(row.total_sqft) if row.total_sqft is not None else None,
+        "revenue": float(row.revenue) if row.revenue is not None else None,
+        "cost_of_stone": float(row.cost_of_stone) if row.cost_of_stone is not None else None,
+        "sct_completed_date": sct_completed_dt.isoformat() if sct_completed_dt else None,
+        "is_cost_of_stone_editable": True,
+    }
+
+
 @router.get("/fabs/cost-of-stone", response_model=SuccessResponse[dict])
 async def get_fabs_cost_of_stone_queue(
     skip: int = Query(0, ge=0, description="Number of records to skip"),
@@ -6506,6 +6678,12 @@ async def get_fabs_cost_of_stone_queue(
     date_filter: Optional[str] = Query(None, description="Predefined date filter: today, this_week, last_week, this_month, last_month, next_week, next_month"),
     sct_completed_start: Optional[date] = Query(None, description="Filter by sct_completed_date on or after this date (YYYY-MM-DD)"),
     sct_completed_end: Optional[date] = Query(None, description="Filter by sct_completed_date on or before this date (YYYY-MM-DD)"),
+    sort_by: Optional[str] = Query(None, description="Sort the whole queue by a column: fab_id, fab_type, job_no, job_name, acct_name, total_sq_ft, revenue, sct_completed_date (with sort_dir). Without it: oldest SCT completion first."),
+    sort_dir: Optional[str] = Query(None, description="'asc' (default) or 'desc'; used with sort_by"),
+    export_format: Optional[str] = Query(None, alias="format", description="'csv' downloads the queue as a CSV file instead of JSON"),
+    scope: Optional[str] = Query(None, description="With format=csv: 'all' for every FAB matching the filters (in the sort order), 'page' (default) for the requested page"),
+    columns: Optional[str] = Query(None, description="With format=csv: comma-separated column ids, in the order the table shows them"),
+    headers: Optional[str] = Query(None, description="With format=csv: JSON array of column headings, one per column"),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -6518,6 +6696,17 @@ async def get_fabs_cost_of_stone_queue(
     Returns rows grouped by sct_completed_date.
     """
     _ = current_user
+
+    # Check the sort and export options before touching the queue.
+    order_by = order_by_for(COST_OF_STONE_SORT_COLUMNS, sort_by, sort_dir, Fab.id) if sort_by else None
+    export = export_mode(export_format, scope)
+    export_columns: list = []
+    skipped_columns: list = []
+    export_set = fab_export_list("cost_of_stone")
+    if export:
+        export_columns, skipped_columns = resolve_export_columns(
+            export_set.columns, export_set.default_columns, columns, headers
+        )
 
     base_query = (
         select(
@@ -6597,13 +6786,28 @@ async def get_fabs_cost_of_stone_queue(
     total_result = await db.execute(select(func.count()).select_from(base_query.subquery()))
     total = total_result.scalar() or 0
 
-    result = await db.execute(
-        base_query
-        .order_by(Fab.sct_completed_date.asc().nulls_last(), Fab.id.desc())
-        .offset(skip)
-        .limit(limit)
+    # A sorted column orders the whole queue; otherwise oldest SCT completion first, as before.
+    ordered_query = base_query.order_by(
+        *(order_by or (Fab.sct_completed_date.asc().nulls_last(), Fab.id.desc()))
     )
+
+    if export == "all":
+        ensure_within_export_limit(total)
+        export_rows = [_cost_of_stone_row(row) for row in (await db.execute(ordered_query)).all()]
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(export_rows)), skipped_columns,
+            row_count=len(export_rows),
+        )
+
+    result = await db.execute(ordered_query.offset(skip).limit(limit))
     rows = result.all()
+
+    if export == "page":
+        page_rows = [_cost_of_stone_row(row) for row in rows]
+        return csv_response(
+            export_set.filename, stream_csv(export_columns, _one_export_batch(page_rows)), skipped_columns,
+            row_count=len(page_rows),
+        )
 
     data = []
     grouped_rows = defaultdict(list)
@@ -6611,24 +6815,7 @@ async def get_fabs_cost_of_stone_queue(
         sct_completed_dt = row.sct_completed_date
         group_key = sct_completed_dt.date().isoformat() if sct_completed_dt else "unknown"
 
-        row_data = {
-            "fab_id": row.fab_id,
-            "fab_type": row.fab_type,
-            "job_number": row.job_number,
-            "job_name": row.job_name,
-            "account_name": row.account_name,
-            "stone_type_name": row.stone_type_name,
-            "stone_color_name": row.stone_color_name,
-            "edge_name": row.edge_name,
-            "stone_thickness_value": row.stone_thickness_value,
-            "input_area": row.input_area,
-            "fab_info": row.fab_info,
-            "total_sqft": float(row.total_sqft) if row.total_sqft is not None else None,
-            "revenue": float(row.revenue) if row.revenue is not None else None,
-            "cost_of_stone": float(row.cost_of_stone) if row.cost_of_stone is not None else None,
-            "sct_completed_date": sct_completed_dt.isoformat() if sct_completed_dt else None,
-            "is_cost_of_stone_editable": True,
-        }
+        row_data = _cost_of_stone_row(row)
 
         data.append(row_data)
         grouped_rows[group_key].append(row_data)
