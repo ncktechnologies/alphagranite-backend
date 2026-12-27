@@ -730,3 +730,30 @@ async def add_file_to_cnc_drafting(
         },
         f"{len(uploaded_ids)} file(s) added to CNC drafting successfully",
     )
+
+
+@router.delete("/CNC/{cnc_id}/file/{file_id}", response_model=SuccessResponse[None])
+async def delete_file_from_cnc_drafting(
+    cnc_id: int,
+    file_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Take a file off a CNC drafting entry (the file itself is kept)"""
+
+    result = await db.execute(select(CNCDrafting).where(CNCDrafting.id == cnc_id))
+    cnc = result.scalar_one_or_none()
+    if not cnc:
+        raise error_response("CNC drafting not found", 404)
+
+    file_ids = cnc.file_ids.split(",") if cnc.file_ids else []
+    if str(file_id) not in file_ids:
+        raise error_response("File not found in CNC drafting", 404)
+
+    file_ids.remove(str(file_id))
+    cnc.file_ids = ",".join(file_ids) or None
+    cnc.updated_at = strip_timezone(app_now())
+    cnc.updated_by = current_user.id
+    await db.commit()
+
+    return success_response(None, "File removed from CNC drafting successfully")
