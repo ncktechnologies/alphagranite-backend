@@ -44,7 +44,7 @@ class RequestLoggerMiddleware(BaseHTTPMiddleware):
         logger.info(f"📥 INCOMING REQUEST")
         logger.info(f"{'='*80}")
         logger.info(f"Method: {request.method}")
-        logger.info(f"URL: {request.url.replace(query="")}")
+        logger.info(f"URL: {request.url.replace(query='')}")
         logger.info(f"Path: {request.url.path}")
         
         # Log query parameters
