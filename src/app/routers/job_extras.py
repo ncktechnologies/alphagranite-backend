@@ -31,7 +31,7 @@ from pydantic import BaseModel
 from src.app.database import get_db
 from src.app.database.user import User
 from src.app.middleware.jwt_auth import get_current_user  # ADD THIS LINE
-from src.app.interface.response_wrappers import success_response, error_response
+from src.app.interface.response_wrappers import success_response
 
 router = APIRouter()
 
@@ -328,7 +328,7 @@ async def delete_file_from_final_programming(
     file_id: int,
     db: AsyncSession = Depends(get_db)
 ):
-    """Delete file from final programming (soft delete in database)"""
+    """Delete file from final programming (the file itself is kept)"""
     
     # Get final programming
     result = await db.execute(async_select(FinalProgramming).where(FinalProgramming.id == fp_id))
@@ -346,13 +346,6 @@ async def delete_file_from_final_programming(
     
     file_ids.remove(file_id_str)
     fp.file_ids = ",".join(file_ids)
-    
-    # Soft delete the file record
-    file_result = await db.execute(async_select(File).where(File.id == file_id))
-    file_record = file_result.scalar_one_or_none()
-    
-    if file_record:
-        file_record.deleted_at = app_now()
     
     await db.commit()
     await db.refresh(fp)
@@ -620,7 +613,7 @@ async def delete_file_from_slabsmith(
     file_id: int,  # Changed from str to int
     db: AsyncSession = Depends(get_db)
 ):
-    """Delete file from SlabSmith (soft delete in database)"""
+    """Delete file from SlabSmith (the file itself is kept)"""
     
     # Get slabsmith
     result = await db.execute(async_select(SlabSmith).where(SlabSmith.id == slabsmith_id))
@@ -638,13 +631,6 @@ async def delete_file_from_slabsmith(
     
     file_ids.remove(file_id_str)
     slabsmith.file_ids = ",".join(file_ids)
-    
-    # Soft delete the file record
-    file_result = await db.execute(async_select(File).where(File.id == file_id))
-    file_record = file_result.scalar_one_or_none()
-    
-    if file_record:
-        file_record.deleted_at = app_now()
     
     await db.commit()
     await db.refresh(slabsmith)
@@ -768,7 +754,7 @@ async def delete_file_from_drafting(
     file_id: int,  # Changed from str to int
     db: AsyncSession = Depends(get_db)
 ):
-    """Delete file from drafting (soft delete in database)"""
+    """Delete file from drafting (the file itself is kept)"""
     
     # Get drafting
     result = await db.execute(async_select(Drafting).where(Drafting.id == drafting_id))
@@ -786,13 +772,6 @@ async def delete_file_from_drafting(
     
     file_ids.remove(file_id_str)
     drafting.file_ids = ",".join(file_ids)
-    
-    # Soft delete the file record
-    file_result = await db.execute(async_select(File).where(File.id == file_id))
-    file_record = file_result.scalar_one_or_none()
-    
-    if file_record:
-        file_record.deleted_at = app_now()
     
     await db.commit()
     await db.refresh(drafting)

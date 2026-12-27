@@ -441,7 +441,7 @@ async def get_audit_trail_by_id(
     audit = result.scalars().first()
 
     if not audit:
-        return error_response(f"Audit trail {audit_id} not found", status_code=404)
+        raise error_response(f"Audit trail {audit_id} not found", status_code=404)
 
     ids = _infer_related_ids(audit)
 

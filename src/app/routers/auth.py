@@ -25,6 +25,7 @@ from fastapi import APIRouter, Depends, Request, BackgroundTasks, HTTPException,
 # Import database session dependency
 from src.app.database import get_db
 from src.app.database.user_role import UserRole
+from src.app.middleware.jwt_auth import inactive_too_long
 
 bearer_scheme = HTTPBearer()
 
@@ -103,6 +104,9 @@ async def refresh_token(
     user = res.scalars().first()
     if not user or getattr(user, "status", None) != 1:
         raise error_response("User not found or inactive", status.HTTP_401_UNAUTHORIZED)
+    # New tokens would be refused on their first use, leaving the person neither signed in nor out.
+    if inactive_too_long(user):
+        raise error_response("Token expired due to inactivity", status.HTTP_401_UNAUTHORIZED)
 
     # Generate new tokens
     token_data = {

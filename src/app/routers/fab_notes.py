@@ -12,7 +12,8 @@ from src.app.database.user import User
 from src.app.interface.business_schemas import (
     FabNotesCreate, FabNotesUpdate, FabNotesResponse
 )
-from src.app.interface.response_wrappers import SuccessResponse, error_response, success_response
+from src.app.interface.response_wrappers import SuccessResponse, success_response
+from src.app.utils.helpers import error_response
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.utils.helpers import app_now, to_app_tz
 
