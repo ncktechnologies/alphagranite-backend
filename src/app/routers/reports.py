@@ -68,10 +68,11 @@ from src.app.service.performance_data import (
     weekly_overhead_for_year,
 )
 from src.app.service.monthly_end_of_month_status_report import send_monthly_end_of_month_status_report
+from src.app.service.report_access import require_report_access
 from src.app.utils.helpers import error_response, app_now, to_app_tz, app_today
 from src.app.utils.redo import apply_ag_redo_revenue
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_report_access)])
 
 
 class InstallerRateUpsert(BaseModel):
@@ -8280,7 +8281,7 @@ async def create_service_level_setting(
         )
     ).scalar_one_or_none()
     if existing:
-        return error_response(
+        raise error_response(
             f"Setting for fab_type='{payload.fab_type}' stage='{payload.stage_name}' already exists (id={existing.id}). Use PATCH to update.",
             400,
         )
@@ -8321,11 +8322,11 @@ async def update_service_level_setting(
 ):
     """Update target_days, at_risk_days, or is_applicable for a single SLA setting row."""
     if payload.target_days is None and payload.at_risk_days is None and payload.is_applicable is None:
-        return error_response("At least one field is required", 400)
+        raise error_response("At least one field is required", 400)
 
     row = (await db.execute(select(ServiceLevelSetting).where(ServiceLevelSetting.id == setting_id))).scalar_one_or_none()
     if not row:
-        return error_response("Service level setting not found", 404)
+        raise error_response("Service level setting not found", 404)
 
     if payload.target_days is not None:
         row.target_days = payload.target_days
@@ -8363,7 +8364,7 @@ async def delete_service_level_setting(
     """Delete a single SLA setting row."""
     row = (await db.execute(select(ServiceLevelSetting).where(ServiceLevelSetting.id == setting_id))).scalar_one_or_none()
     if not row:
-        return error_response("Service level setting not found", 404)
+        raise error_response("Service level setting not found", 404)
     await db.delete(row)
     await db.commit()
     return success_response({"id": setting_id}, "Service level setting deleted")

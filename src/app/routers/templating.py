@@ -640,7 +640,7 @@ async def update_template_review(
     """
     fab = await db.get(Fab, fab_id)
     if not fab:
-        return error_response("FAB not found", 404)
+        raise error_response("FAB not found", 404)
     
     # Update FAB template received status
     fab.template_received = review_data.template_received
@@ -685,7 +685,7 @@ async def mark_template_review_complete(
     """
     fab = await db.get(Fab, fab_id)
     if not fab:
-        return error_response("FAB not found", 404)
+        raise error_response("FAB not found", 404)
     
     # Update template review complete status
     fab.template_review_complete = review_data.template_review_complete
@@ -725,11 +725,11 @@ async def update_templating_work(
     templating = result.scalar_one_or_none()
     
     if not templating:
-        return error_response("Templating not found for this FAB", 404)
+        raise error_response("Templating not found for this FAB", 404)
     
     # Verify the technician is assigned to this templating
     if templating.technician_id != current_user.id:
-        return error_response("You are not assigned to this templating task", 403)
+        raise error_response("You are not assigned to this templating task", 403)
     
     # Update templating fields
     templating.is_completed = work_data.is_completed
