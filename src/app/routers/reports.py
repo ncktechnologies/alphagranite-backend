@@ -8502,18 +8502,18 @@ def _figures_of(build):
 
 
 _PERIOD_PARAMS = {"start_date": date.fromisoformat, "end_date": date.fromisoformat}
-register_report("redo-analysis", title="Redo Analysis", build=_figures_of(_redo_analysis), params=_PERIOD_PARAMS)
-register_report("shop-status", title="Shop Status", build=_figures_of(_shop_status), params=_PERIOD_PARAMS)
+register_report("redo-analysis", permission=REPORT_PERMISSIONS["redo-analysis"], title="Redo Analysis", build=_figures_of(_redo_analysis), params=_PERIOD_PARAMS)
+register_report("shop-status", permission=REPORT_PERMISSIONS["shop-status"], title="Shop Status", build=_figures_of(_shop_status), params=_PERIOD_PARAMS)
 register_report(
-    "install-performance", title="Install Performance", build=_figures_of(_install_performance),
+    "install-performance", permission=REPORT_PERMISSIONS["install-performance"], title="Install Performance", build=_figures_of(_install_performance),
     params={**_PERIOD_PARAMS, "installer_id": int, "installer_name": str, "top_n": int},
 )
 register_report(
-    "weekly-trends", title="Install & Template Trends", build=_figures_of(_weekly_trends),
+    "weekly-trends", permission=REPORT_PERMISSIONS["weekly-trends"], title="Install & Template Trends", build=_figures_of(_weekly_trends),
     params={"start_at": datetime.fromisoformat, "end_at": datetime.fromisoformat},
 )
 register_report(
-    "service-level", title="Service Level", build=_figures_of(_service_level),
+    "service-level", permission=REPORT_PERMISSIONS["service-level"], title="Service Level", build=_figures_of(_service_level),
     params={**_PERIOD_PARAMS, "date_basis": str, "sla_days": int, "stage": str, "status": str},
 )
 
