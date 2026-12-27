@@ -56,3 +56,8 @@ def test_every_report_with_figures_can_be_opened_again():
         "redo-analysis", "shop-status", "install-performance", "weekly-trends", "service-level", "time-in-stage", "sla-delays"}
     assert report_drill._REPORTS["time-in-stage"].permission == "time_in_stage"
     assert report_drill._REPORTS["sla-delays"].permission == "sla_delays"
+
+
+def test_every_drill_needs_the_permission_of_its_report():
+    assert report_drill._REPORTS["redo-analysis"].permission == "redo_analysis"
+    assert [name for name, report in report_drill._REPORTS.items() if not report.permission] == []

@@ -12,11 +12,12 @@ from src.app.database.performance_data import PerformanceStaticData, Subcontract
 from src.app.database.user import User
 from src.app.interface.response_wrappers import SuccessResponse, success_response
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service.report_access import require_report_access
 from src.app.routers.reports import _week_windows_for_month
 from src.app.service.performance_data import get_static_data, get_static_data_row, subcontractor_labor_by_week
 from src.app.utils.helpers import app_now, error_response
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_report_access)])
 
 # Report weeks end on Friday (the labor cost reports' default week_ending_weekday).
 REPORT_WEEK_ENDING_WEEKDAY = 4

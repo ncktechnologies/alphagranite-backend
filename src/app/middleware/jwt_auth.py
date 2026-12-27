@@ -95,6 +95,13 @@ from src.app.utils.helpers import app_now
 
 INACTIVITY_TIMEOUT = timedelta(hours=8)
 
+
+def inactive_too_long(user: User) -> bool:
+    last_activity = user.updated_at or user.created_at
+    # Timestamps may come back tz-aware or naive depending on the column type.
+    return bool(last_activity and datetime.now(last_activity.tzinfo) - last_activity > INACTIVITY_TIMEOUT)
+
+
 # Public routes that should NOT require authentication
 PUBLIC_PATHS = [
     "/api/v1/files/download",
@@ -133,9 +140,7 @@ async def get_current_user(request: Request, db: AsyncSession = Depends(get_db))
         if not user:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
 
-        last_activity = user.updated_at or user.created_at
-        # Timestamps may come back tz-aware or naive depending on the column type.
-        if last_activity and datetime.now(last_activity.tzinfo) - last_activity > INACTIVITY_TIMEOUT:
+        if inactive_too_long(user):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Token expired due to inactivity",
