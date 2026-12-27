@@ -34,9 +34,12 @@ from src.app.interface.generated_schemas import (
     SlabSmith,
 )
 from src.app.middleware.jwt_auth import get_current_user
+from src.app.service.report_access import require_report_access
 from src.app.utils.helpers import success_response, to_app_tz
 
-router = APIRouter(prefix="/reports/completed-work", tags=["Reports"])
+router = APIRouter(
+    prefix="/reports/completed-work", tags=["Reports"], dependencies=[Depends(require_report_access)]
+)
 
 # The placeholder user the Caspio migration put on every record it created.
 MIGRATION_USERNAME = "migration_bot"
