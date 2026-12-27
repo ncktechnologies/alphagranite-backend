@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.app.database.fab import Fab
 from src.app.database.fab_visibility import INCLUDE_REMOVED_FABS
 from src.app.utils.helpers import error_response
-from src.app.utils.permissions import PermissionChecker
+from src.app.service.report_access import check_report_permission
 
 FAB_UNIT = ("FAB", "FABs")
 
@@ -143,7 +143,7 @@ async def open_figure(db: AsyncSession, key: str, user: Any) -> tuple[DrillRepor
     except ValueError:
         raise error_response("This report link is not valid. Open the figure from the report again.", 400)
     if report.permission:
-        await PermissionChecker(report.permission, "read")(db=db, current_user=user)
+        await check_report_permission(report.permission, db, user)
     figures = await report.build(db, **params)
     # A figure that has dropped to nothing since the link was made is an empty list, not an error.
     return report, figures, figures.figures.get(figure_name) or Figure("No records")
