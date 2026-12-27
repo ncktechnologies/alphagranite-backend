@@ -266,11 +266,9 @@ async def test_a_figure_that_is_empty_now_opens_an_empty_list(api):
 async def test_a_link_needs_the_permission_of_its_report(api):
     api.user.is_super_admin = False
     api.user.id = 99  # no role
-    for report in ("time-in-stage", "sla-delays"):
+    for report in ("time-in-stage", "sla-delays", "redo-analysis", "shop-status", "install-performance", "weekly-trends", "service-level"):
         await _get(api, "/reports/drill", expect=403, drill=f"{report}?figure=fabs")
         await _get(api, "/fabs", expect=403, drill=f"{report}?figure=fabs")
-    # The other reports check no permission of their own.
-    await _get(api, "/reports/drill", drill="shop-status?figure=fabs")
 
 
 async def test_a_figure_larger_than_the_postgres_parameter_limit_opens(api):
