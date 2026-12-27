@@ -771,6 +771,7 @@ async def delete_file_from_cnc_drafting(
 
     file_ids.remove(str(file_id))
     cnc.file_ids = ",".join(file_ids) or None
+    await audit.record_files(db, current_user, audit.FILE_REMOVE, [file_id], place="CNC Programming", fab_id=cnc.fab_id)
     cnc.updated_at = strip_timezone(app_now())
     cnc.updated_by = current_user.id
     await db.commit()
