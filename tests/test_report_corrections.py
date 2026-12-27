@@ -39,6 +39,7 @@ from src.app.interface.generated_schemas import (
 )
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import report_corrections, reports
+from src.app.service.report_access import require_report_access
 
 TABLES = [Status, Department, User, Role, UserRole, ActionMenu, Permission, RolePermission, Account, BusinessJob,
           StoneType, StoneColor, StoneThickness, Edge, Fab, Templating, Drafting, DraftingSession, Revision,
@@ -155,6 +156,7 @@ async def api():
     app.include_router(report_corrections.router)
     app.dependency_overrides[get_db] = db_override
     app.dependency_overrides[get_current_user] = current_user
+    app.dependency_overrides[require_report_access] = lambda: None  # tests/test_report_access.py covers who may read
     client = TestClient(app)
 
     async def rows(model):

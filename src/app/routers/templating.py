@@ -668,7 +668,7 @@ async def update_template_review(
     """
     fab = await db.get(Fab, fab_id)
     if not fab:
-        return error_response("FAB not found", 404)
+        raise error_response("FAB not found", 404)
     
     changes = audit.ChangeLog(db, current_user).watch(
         fab, "templating_review", f"Template review updated for FAB {fab.id}"
@@ -717,7 +717,7 @@ async def mark_template_review_complete(
     """
     fab = await db.get(Fab, fab_id)
     if not fab:
-        return error_response("FAB not found", 404)
+        raise error_response("FAB not found", 404)
     
     changes = audit.ChangeLog(db, current_user).watch(
         fab, "templating_review_complete", f"Template review completion changed for FAB {fab.id}"
@@ -761,11 +761,11 @@ async def update_templating_work(
     templating = result.scalar_one_or_none()
     
     if not templating:
-        return error_response("Templating not found for this FAB", 404)
+        raise error_response("Templating not found for this FAB", 404)
     
     # Verify the technician is assigned to this templating
     if templating.technician_id != current_user.id:
-        return error_response("You are not assigned to this templating task", 403)
+        raise error_response("You are not assigned to this templating task", 403)
     
     changes = audit.ChangeLog(db, current_user, fab_id=templating.fab_id).watch(
         templating, "templating_work_update", f"Templating work updated for FAB {templating.fab_id}"

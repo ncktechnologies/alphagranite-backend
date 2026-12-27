@@ -25,6 +25,7 @@ from src.app.interface.generated_schemas import (
 )
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import completed_work_report
+from src.app.service.report_access import require_report_access
 
 TABLES = [Status, User, Account, BusinessJob, StoneType, StoneColor, Fab, Drafting, DraftingSession,
           Revision, FinalProgramming, FinalProgrammingSession]
@@ -126,6 +127,7 @@ async def client():
     app.include_router(completed_work_report.router)
     app.dependency_overrides[get_db] = db_override
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[require_report_access] = lambda: None  # tests/test_report_access.py covers who may read
     # SQLite compares naive timestamps; production uses the app timezone.
     with patch.object(completed_work_report, "to_app_tz", lambda value: value):
         yield TestClient(app)

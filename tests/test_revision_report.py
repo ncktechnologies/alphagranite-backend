@@ -23,6 +23,7 @@ from src.app.database.user import User
 from src.app.interface.generated_schemas import Drafting, DraftingSession, Revision, ShopRevision, Templating
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.routers import reports
+from src.app.service.report_access import require_report_access
 
 TABLES = [Status, User, Account, BusinessJob, StoneType, StoneColor, StoneThickness, Edge, Fab, Templating,
           Drafting, DraftingSession, Revision, ShopRevision]
@@ -113,6 +114,7 @@ async def client():
     app.include_router(reports.router)
     app.dependency_overrides[get_db] = db_override
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1)
+    app.dependency_overrides[require_report_access] = lambda: None  # tests/test_report_access.py covers who may read
     yield TestClient(app)
     await engine.dispose()
 

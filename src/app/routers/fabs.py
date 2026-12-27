@@ -2764,7 +2764,7 @@ async def update_fab(
     new_current_stage = None
     
     # Handle drafter assignment
-    if fab_data.drafter_id and fab.data.drafter_id != fab.drafter_id:
+    if fab_data.drafter_id and fab_data.drafter_id != fab.drafter_id:
         # New drafter assigned
         fab.drafter_id = fab_data.drafter_id
         fab.drafter_assigned_by = current_user.id

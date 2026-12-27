@@ -770,7 +770,7 @@ async def get_drafting_by_fab(
     return success_response(drafting, "Drafting fetched successfully")
 
 
-@router.post("/drafting/{drafting_id}/add-file", response_model=SuccessResponse[None])
+@router.post("/drafting/{drafting_id}/add-file", response_model=SuccessResponse[dict])
 async def add_file_to_drafting(
     drafting_id: int,
     file_id: int,
