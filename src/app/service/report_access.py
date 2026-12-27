@@ -5,10 +5,14 @@ These are the same permission codes, checked where the figures are served, so a 
 be opened by typing its address either. A new report endpoint must be added here:
 tests/test_report_access.py fails for one that is missing.
 """
-from fastapi import Depends, Request
+import re
+
+from fastapi import Depends, HTTPException, Request
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.app.database import get_db
+from src.app.database.action_menu import ActionMenu
 from src.app.database.user import User
 from src.app.middleware.jwt_auth import get_current_user
 from src.app.utils.permissions import PermissionChecker
@@ -60,6 +64,29 @@ def permission_for(path: str, path_params: dict) -> str | None:
     return REPORT_PERMISSIONS.get(name)
 
 
+def _as_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+async def check_report_permission(key: str, db: AsyncSession, user: User) -> None:
+    """Raise 403 unless one of the user's roles can read the report.
+
+    Codes are typed in by hand when a permission is created ("Redos" has the code reportredo), so
+    like the web this accepts a permission whose code or whose name matches.
+    """
+    if user.is_super_admin:
+        return
+    menus = (await db.execute(select(ActionMenu.code, ActionMenu.name))).all()
+    codes = [menu.code for menu in menus if key in (menu.code, _as_key(menu.name))] or [key]
+    for code in codes[:-1]:
+        try:
+            await PermissionChecker(code, "read")(db=db, current_user=user)
+            return
+        except HTTPException:
+            continue
+    await PermissionChecker(codes[-1], "read")(db=db, current_user=user)
+
+
 async def require_report_access(
     request: Request,
     db: AsyncSession = Depends(get_db),
@@ -68,4 +95,4 @@ async def require_report_access(
     code = permission_for(request.scope["route"].path, request.path_params)
     # An unknown export name is left to the endpoint, which answers that there is no such report.
     if code is not None:
-        await PermissionChecker(code, "read")(db=db, current_user=current_user)
+        await check_report_permission(code, db, current_user)
