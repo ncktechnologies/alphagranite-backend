@@ -151,47 +151,57 @@ async def _resolve_installer_role_for_job(
     return INSTALLER_ROLE_LEAD
 
 
-def _installer_sessions(job_id: int, installer_id: int, fab_id: Optional[int], *statuses: str):
-    """The installer's sessions on a job, best match first.
+def _timer_sessions(model, person, job_id: int, person_id: int, fab_id: Optional[int], *statuses: str):
+    """A person's timer sessions on a job, best match first.
 
+    *model* and *person* are the session table and its column for the installer or templater.
     A job can have several FABs, each with its own timer, so a request for one FAB must
     never get another FAB's session. A session started without a FAB still belongs to
     whichever FAB is on screen until it is stopped; otherwise nobody could stop it.
     """
-    query = select(InstallerJobTimerSession).where(
-        InstallerJobTimerSession.job_id == job_id,
-        InstallerJobTimerSession.installer_id == installer_id,
-    )
+    query = select(model).where(model.job_id == job_id, person == person_id)
     if statuses:
-        query = query.where(InstallerJobTimerSession.status.in_(statuses))
-    if fab_id is not None:
+        query = query.where(model.status.in_(statuses))
+    if fab_id is None:
+        # The whole job: what is running now matters more than what was started last.
+        query = query.order_by((model.status == "running").desc())
+    else:
         query = query.where(
-            or_(
-                InstallerJobTimerSession.fab_id == fab_id,
-                and_(
-                    InstallerJobTimerSession.fab_id.is_(None),
-                    InstallerJobTimerSession.status != "stopped",
-                ),
-            )
-        ).order_by(
-            (InstallerJobTimerSession.status == "stopped").asc(),
-            InstallerJobTimerSession.fab_id.is_(None).asc(),
-        )
-    return query.order_by(
-        InstallerJobTimerSession.created_at.desc(),
-        InstallerJobTimerSession.id.desc(),
+            or_(model.fab_id == fab_id, and_(model.fab_id.is_(None), model.status != "stopped"))
+        ).order_by((model.status == "stopped").asc(), model.fab_id.is_(None).asc())
+    return query.order_by(model.created_at.desc(), model.id.desc())
+
+
+def _timer_history_sessions(model, person, job_id: int, person_id: int, fab_id: Optional[int]):
+    """Every session for the history, oldest first: the FAB's own and those recorded without a FAB."""
+    query = select(model).where(model.job_id == job_id, person == person_id)
+    if fab_id is not None:
+        query = query.where(or_(model.fab_id == fab_id, model.fab_id.is_(None)))
+    return query.order_by(model.created_at, model.id)
+
+
+def _installer_sessions(job_id: int, installer_id: int, fab_id: Optional[int], *statuses: str):
+    return _timer_sessions(
+        InstallerJobTimerSession, InstallerJobTimerSession.installer_id, job_id, installer_id, fab_id, *statuses
     )
 
 
-async def _assert_no_other_running_timer_on_job(db: AsyncSession, session: InstallerJobTimerSession) -> None:
+def _templater_sessions(job_id: int, templater_id: int, fab_id: Optional[int], *statuses: str):
+    return _timer_sessions(
+        TemplaterJobTimerSession, TemplaterJobTimerSession.templater_id, job_id, templater_id, fab_id, *statuses
+    )
+
+
+async def _assert_no_other_running_timer_on_job(db: AsyncSession, session, person) -> None:
     """Resuming one FAB's timer must not leave two timers running on the same job."""
+    model = type(session)
     result = await db.execute(
-        select(InstallerJobTimerSession.fab_id)
+        select(model.fab_id)
         .where(
-            InstallerJobTimerSession.job_id == session.job_id,
-            InstallerJobTimerSession.installer_id == session.installer_id,
-            InstallerJobTimerSession.status == "running",
-            InstallerJobTimerSession.id != session.id,
+            model.job_id == session.job_id,
+            person == getattr(session, person.key),
+            model.status == "running",
+            model.id != session.id,
         )
         .limit(1)
     )
@@ -514,7 +524,7 @@ async def resume_installer_job_timer(
     if not session:
         raise error_response("No paused timer found for this installer and job", 404)
 
-    await _assert_no_other_running_timer_on_job(db, session)
+    await _assert_no_other_running_timer_on_job(db, session, InstallerJobTimerSession.installer_id)
 
     installer_role = await _resolve_role_for_timer_session(db, session, installer_id, fab_id)
     _enforce_lead_only_sqft(payload, installer_role)
@@ -719,9 +729,12 @@ async def get_installer_job_timer_history(
     """Get timer history for an installer on a job"""
     installer_id = current_user.id
     
-    # Same sessions the timer itself uses, oldest first
-    sessions_result = await db.execute(_installer_sessions(job_id, installer_id, fab_id))
-    sessions = sorted(sessions_result.scalars().all(), key=lambda item: (item.created_at, item.id))
+    sessions_result = await db.execute(
+        _timer_history_sessions(
+            InstallerJobTimerSession, InstallerJobTimerSession.installer_id, job_id, installer_id, fab_id
+        )
+    )
+    sessions = sessions_result.scalars().all()
 
     events_result = await db.execute(
         select(InstallerJobTimerEvent).where(
@@ -871,11 +884,7 @@ async def pause_templater_job_timer(
     """Pause a templater timer"""
     
     result = await db.execute(
-        select(TemplaterJobTimerSession).where(
-            TemplaterJobTimerSession.job_id == job_id,
-            TemplaterJobTimerSession.templater_id == templater_id,
-            TemplaterJobTimerSession.status == "running",
-        )
+        _templater_sessions(job_id, templater_id, fab_id, "running").limit(1)
     )
     session = result.scalar_one_or_none()
     
@@ -949,16 +958,14 @@ async def resume_templater_job_timer(
     """Resume a paused templater timer"""
     
     result = await db.execute(
-        select(TemplaterJobTimerSession).where(
-            TemplaterJobTimerSession.job_id == job_id,
-            TemplaterJobTimerSession.templater_id == templater_id,
-            TemplaterJobTimerSession.status == "paused",
-        )
+        _templater_sessions(job_id, templater_id, fab_id, "paused").limit(1)
     )
     session = result.scalar_one_or_none()
     
     if not session:
         raise error_response("No paused timer found for this templater and job", 404)
+
+    await _assert_no_other_running_timer_on_job(db, session, TemplaterJobTimerSession.templater_id)
     
     now = app_now()
     
@@ -1024,11 +1031,7 @@ async def stop_templater_job_timer(
     """Stop a templater timer"""
     
     result = await db.execute(
-        select(TemplaterJobTimerSession).where(
-            TemplaterJobTimerSession.job_id == job_id,
-            TemplaterJobTimerSession.templater_id == templater_id,
-            TemplaterJobTimerSession.status.in_(["running", "paused"]),
-        )
+        _templater_sessions(job_id, templater_id, fab_id, "running", "paused").limit(1)
     )
     session = result.scalar_one_or_none()
     
@@ -1105,14 +1108,9 @@ async def get_templater_job_timer_state(
 ):
     """Get current templater timer state for a job"""
     
-    # Get latest session
+    # Get the latest session for this FAB (or for the job when no FAB is given)
     result = await db.execute(
-        select(TemplaterJobTimerSession).where(
-            TemplaterJobTimerSession.job_id == job_id,
-            TemplaterJobTimerSession.templater_id == templater_id,
-        )
-        .order_by(TemplaterJobTimerSession.created_at.desc())
-        .limit(1)
+        _templater_sessions(job_id, templater_id, fab_id).limit(1)
     )
     latest = result.scalar_one_or_none()
     
@@ -1177,21 +1175,16 @@ async def get_templater_job_timer_history(
         if not templater_name:
             templater_name = templater.username
     
-    # Get all sessions
     sessions_result = await db.execute(
-        select(TemplaterJobTimerSession).where(
-            TemplaterJobTimerSession.job_id == job_id,
-            TemplaterJobTimerSession.templater_id == templater_id,
+        _timer_history_sessions(
+            TemplaterJobTimerSession, TemplaterJobTimerSession.templater_id, job_id, templater_id, fab_id
         )
-        .order_by(TemplaterJobTimerSession.created_at)
     )
     sessions = sessions_result.scalars().all()
-    
-    # Get all events
+
     events_result = await db.execute(
         select(TemplaterJobTimerEvent).where(
-            TemplaterJobTimerEvent.job_id == job_id,
-            TemplaterJobTimerEvent.templater_id == templater_id,
+            TemplaterJobTimerEvent.session_id.in_([item.id for item in sessions])
         )
         .order_by(TemplaterJobTimerEvent.event_at)
     )
