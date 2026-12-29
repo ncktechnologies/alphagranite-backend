@@ -151,6 +151,59 @@ async def _resolve_installer_role_for_job(
     return INSTALLER_ROLE_LEAD
 
 
+def _installer_sessions(job_id: int, installer_id: int, fab_id: Optional[int], *statuses: str):
+    """The installer's sessions on a job, best match first.
+
+    A job can have several FABs, each with its own timer, so a request for one FAB must
+    never get another FAB's session. A session started without a FAB still belongs to
+    whichever FAB is on screen until it is stopped; otherwise nobody could stop it.
+    """
+    query = select(InstallerJobTimerSession).where(
+        InstallerJobTimerSession.job_id == job_id,
+        InstallerJobTimerSession.installer_id == installer_id,
+    )
+    if statuses:
+        query = query.where(InstallerJobTimerSession.status.in_(statuses))
+    if fab_id is not None:
+        query = query.where(
+            or_(
+                InstallerJobTimerSession.fab_id == fab_id,
+                and_(
+                    InstallerJobTimerSession.fab_id.is_(None),
+                    InstallerJobTimerSession.status != "stopped",
+                ),
+            )
+        ).order_by(
+            (InstallerJobTimerSession.status == "stopped").asc(),
+            InstallerJobTimerSession.fab_id.is_(None).asc(),
+        )
+    return query.order_by(
+        InstallerJobTimerSession.created_at.desc(),
+        InstallerJobTimerSession.id.desc(),
+    )
+
+
+async def _assert_no_other_running_timer_on_job(db: AsyncSession, session: InstallerJobTimerSession) -> None:
+    """Resuming one FAB's timer must not leave two timers running on the same job."""
+    result = await db.execute(
+        select(InstallerJobTimerSession.fab_id)
+        .where(
+            InstallerJobTimerSession.job_id == session.job_id,
+            InstallerJobTimerSession.installer_id == session.installer_id,
+            InstallerJobTimerSession.status == "running",
+            InstallerJobTimerSession.id != session.id,
+        )
+        .limit(1)
+    )
+    running = result.first()
+    if running:
+        where = f"FAB {running[0]}" if running[0] else "this job"
+        raise error_response(
+            f"Your timer on {where} is still running. Pause or stop it before resuming this one.",
+            status.HTTP_409_CONFLICT,
+        )
+
+
 def _payload_has_sqft(payload: Optional[InstallerJobTimerCommandRequest]) -> bool:
     return bool(
         payload
@@ -377,11 +430,7 @@ async def pause_installer_job_timer(
     installer_id = current_user.id
     
     result = await db.execute(
-        select(InstallerJobTimerSession).where(
-            InstallerJobTimerSession.job_id == job_id,
-            InstallerJobTimerSession.installer_id == installer_id,
-            InstallerJobTimerSession.status == "running",
-        )
+        _installer_sessions(job_id, installer_id, fab_id, "running").limit(1)
     )
     session = result.scalar_one_or_none()
     
@@ -458,16 +507,14 @@ async def resume_installer_job_timer(
     installer_id = current_user.id
     
     result = await db.execute(
-        select(InstallerJobTimerSession).where(
-            InstallerJobTimerSession.job_id == job_id,
-            InstallerJobTimerSession.installer_id == installer_id,
-            InstallerJobTimerSession.status == "paused",
-        )
+        _installer_sessions(job_id, installer_id, fab_id, "paused").limit(1)
     )
     session = result.scalar_one_or_none()
     
     if not session:
         raise error_response("No paused timer found for this installer and job", 404)
+
+    await _assert_no_other_running_timer_on_job(db, session)
 
     installer_role = await _resolve_role_for_timer_session(db, session, installer_id, fab_id)
     _enforce_lead_only_sqft(payload, installer_role)
@@ -535,17 +582,8 @@ async def stop_installer_job_timer(
     """Stop an installer timer"""
     installer_id = current_user.id
 
-    stop_query = select(InstallerJobTimerSession).where(
-        InstallerJobTimerSession.job_id == job_id,
-        InstallerJobTimerSession.installer_id == installer_id,
-        InstallerJobTimerSession.status.in_(["running", "paused"]),
-    )
-    if fab_id is not None:
-        stop_query = stop_query.where(InstallerJobTimerSession.fab_id == fab_id)
-
-    # Defensive ordering ensures we stop only one concrete active session,
-    # even if legacy data accidentally contains duplicates.
-    stop_query = stop_query.order_by(InstallerJobTimerSession.created_at.desc()).limit(1)
+    # Stop only one concrete session, even if legacy data has duplicates.
+    stop_query = _installer_sessions(job_id, installer_id, fab_id, "running", "paused").limit(1)
 
     result = await db.execute(stop_query)
     session = result.scalar_one_or_none()
@@ -627,14 +665,9 @@ async def get_installer_job_timer_state(
     """Get current installer timer state for a job"""
     installer_id = current_user.id
     
-    # Get latest session
+    # Get the latest session for this FAB (or for the job when no FAB is given)
     result = await db.execute(
-        select(InstallerJobTimerSession).where(
-            InstallerJobTimerSession.job_id == job_id,
-            InstallerJobTimerSession.installer_id == installer_id,
-        )
-        .order_by(InstallerJobTimerSession.created_at.desc())
-        .limit(1)
+        _installer_sessions(job_id, installer_id, fab_id).limit(1)
     )
     latest = result.scalar_one_or_none()
     
@@ -686,21 +719,13 @@ async def get_installer_job_timer_history(
     """Get timer history for an installer on a job"""
     installer_id = current_user.id
     
-    # Get all sessions
-    sessions_result = await db.execute(
-        select(InstallerJobTimerSession).where(
-            InstallerJobTimerSession.job_id == job_id,
-            InstallerJobTimerSession.installer_id == installer_id,
-        )
-        .order_by(InstallerJobTimerSession.created_at)
-    )
-    sessions = sessions_result.scalars().all()
-    
-    # Get all events
+    # Same sessions the timer itself uses, oldest first
+    sessions_result = await db.execute(_installer_sessions(job_id, installer_id, fab_id))
+    sessions = sorted(sessions_result.scalars().all(), key=lambda item: (item.created_at, item.id))
+
     events_result = await db.execute(
         select(InstallerJobTimerEvent).where(
-            InstallerJobTimerEvent.job_id == job_id,
-            InstallerJobTimerEvent.installer_id == installer_id,
+            InstallerJobTimerEvent.session_id.in_([item.id for item in sessions])
         )
         .order_by(InstallerJobTimerEvent.event_at)
     )
