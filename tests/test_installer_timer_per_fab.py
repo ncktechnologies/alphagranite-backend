@@ -68,6 +68,8 @@ async def api(monkeypatch):
             await connection.execute(text("CREATE SCHEMA timer_per_fab_test"))
         for model in (BusinessJob, Fab, InstallScheduling, Session, InstallerJobTimerEvent):
             await connection.execute(CreateTable(model.__table__, include_foreign_key_constraints=[]))
+        # Staging's FAB queries leave out deleted FABs by looking up this table.
+        await connection.execute(CreateTable(Fab.metadata.tables["status"], include_foreign_key_constraints=[]))
         await connection.execute(_row(BusinessJob, id=JOB, job_number="21034"))
         for fab_id in (MUDROOM, BACKSPLASH, POLISH):
             await connection.execute(_row(Fab, id=fab_id, job_id=JOB))
